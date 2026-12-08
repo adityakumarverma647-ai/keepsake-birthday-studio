@@ -1,0 +1,18 @@
+# Environment & secrets
+.env
+
+# Local database & uploaded user media
+data/
+storage/
+.tmp_test_data/
+
+# Built static output & Netlify local link state
+dist/
+.netlify/
+
+# Python & IDE caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.idea/

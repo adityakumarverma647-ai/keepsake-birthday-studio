@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: personalized-birthday-creator
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: APP_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_PATH
+        value: /var/data/birthday_studio.db
+      - key: STORAGE_ROOT
+        value: /var/data/storage
+    disk:
+      name: birthday-data
+      mountPath: /var/data
+      sizeGB: 5

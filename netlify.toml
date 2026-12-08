@@ -1,0 +1,35 @@
+[build]
+  command = "python scripts/build_static.py"
+  publish = "dist"
+
+# Proxy API & uploaded media requests to your hosted FastAPI backend
+# Replace `https://YOUR_BACKEND_HOST.onrender.com` with your Render / Railway / Fly.io URL.
+[[redirects]]
+  from = "/api/*"
+  to = "https://YOUR_BACKEND_HOST.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/media/*"
+  to = "https://YOUR_BACKEND_HOST.onrender.com/media/:splat"
+  status = 200
+  force = true
+
+# SPA fallback so `/studio`, `/birthday/:slug`, and `/preview/:id` render cleanly
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/static/*"
+  [headers.values]
+    Cache-Control = "public, max-age=3600"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "SAMEORIGIN"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
