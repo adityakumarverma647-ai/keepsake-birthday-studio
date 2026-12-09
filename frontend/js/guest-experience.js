@@ -1,5 +1,11 @@
 import { apiRequest, esc, renderSparkleLayer, showToast } from "./api.js";
-import { renderCakeAssemblySvg, renderCakeVisual } from "./cake-svg.js";
+import {
+  DEFAULT_CANDLE_SLOTS,
+  doesCutCrossCake,
+  getRelevantDecorations,
+  renderCakeAssemblySvg,
+  renderCakeVisual,
+} from "./cake-svg.js";
 import {
   renderBalloonClusterSvg,
   renderBirthdayEnvironment,
@@ -1063,399 +1069,451 @@ function renderPersonalWelcome(stage, exp, onNext) {
 }
 
 // ---------------------------------------------------------------------------
-// 04 & 05. Cake Selection -> Large Presentation -> Assembly Options -> Multi-Cut
+// 04 & 05. Cake Selection (Max 2) -> Auto Assembly -> Decorate & Candles -> 2-Point Cut
 // ---------------------------------------------------------------------------
 function renderCakeExperience(stage, exp, onNext) {
-  const cakes = exp.cakes_config?.cakes || [];
-  const allowChoice = exp.cakes_config?.allow_recipient_choice !== false && cakes.length > 1;
+  const rawCakes = exp.cakes_config?.cakes || [];
+  const selectedCakes = rawCakes.filter((c) => c.is_selected).slice(0, 2);
+  const visibleCakes = selectedCakes.length ? selectedCakes : rawCakes.slice(0, 1);
+
   const assemblyEnabled = exp.settings?.animation_config?.cake_assembly_enabled !== false;
-  const requiredCuts = Math.max(1, Math.min(6, Number(exp.settings?.animation_config?.cake_cuts_required || 2)));
   const intro = exp.settings?.intro_config || {};
   const panelCls = getPanelClass(exp.settings, "panel-glass");
 
-  let chosen = cakes.find((c) => c.is_selected) || cakes[0] || { name: "Chocolate Eclipse", style_preset: "chocolate-eclipse" };
-  let phase = allowChoice ? "pick" : "present";
-  let asmMode = "auto";
-  let manualStep = 1;
-  let cutsDone = 0;
-  let cutHint = "";
-  let assemblyTimer = null;
-  let assemblyDone = false;
+  let chosen =
+    visibleCakes[0] || {
+      cake_key: "chocolate-eclipse",
+      name: "Chocolate Eclipse",
+      description: "Dark, fudgy, and celebratory with golden shimmer drizzle.",
+      style_preset: "chocolate-eclipse",
+    };
 
-  const manualStepLabels = [
-    "Bottom Sponge Tier",
-    "Upper Sponge Tier",
-    "Glossy Frosting Pour",
-    "Piped Cream & Sprinkles",
-    "Birthday Candles & Spark",
-  ];
+  let phase = visibleCakes.length === 2 ? "pick" : assemblyEnabled ? "assemble" : "decorate";
+  let assemblyTimer = null;
+  let blowTransitionTimer = null;
+  let knifeRaf = null;
+
+  // Interactive decoration & candle state
+  let candles = DEFAULT_CANDLE_SLOTS.map((x, idx) => ({ x, colorIdx: idx }));
+  let decorations = [];
+  let candleState = "unlit"; // "unlit" | "lit" | "extinguished"
+
+  // Interactive 2-point cutting state
+  let cutLines = [];
+  let point1 = null;
+  let hoverPt = null;
+  let cutHint = "";
+  let knifeBusy = false;
+
+  const toStageCoords = (el, clientX, clientY) => {
+    const r = el.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(320, ((clientX - r.left) / r.width) * 320)),
+      y: Math.max(0, Math.min(274, ((clientY - r.top) / r.height) * 274)),
+      cx: clientX,
+      cy: clientY,
+    };
+  };
 
   function draw() {
     if (phase === "pick") {
       stage.innerHTML = `
         <div class="surface-card guest-card-wide ${panelCls}" style="text-align:center;">
-          <p class="pink-label">STEP 1 · CAKE SELECTION 🎂</p>
+          <p class="pink-label">STEP 1 · CHOOSE YOUR CAKE 🎂</p>
           <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;">
             ${esc(formatSlideText(intro.cake_heading || "Choose a Birthday Cake 🎂", exp))}
           </h2>
           <p class="muted-text" style="margin:8px 0 22px;">
-            ${esc(formatSlideText(intro.cake_pick_instruction || "Select your favorite cake style to view it up close.", exp))}
+            ${esc(formatSlideText(intro.cake_pick_instruction || "Pick which special cake you would like to celebrate with!", exp))}
           </p>
-          <div class="cake-grid">
-            ${cakes
+          <div class="cake-pick-two-grid">
+            ${visibleCakes
               .map(
                 (c) => `
                   <button type="button" class="cake-select-card ${chosen.cake_key === c.cake_key ? "selected" : ""}" data-pickcake="${esc(c.cake_key)}">
-                    ${renderCakeVisual(c, { size: 138, candlesLit: true, cutStage: 0, requiredCuts })}
+                    ${renderCakeVisual(c, { size: 155, candlesLit: false, showCandles: false })}
                     <strong>${esc(c.name)}</strong>
-                    <span class="muted-text" style="font-size:0.78rem;">${esc(c.description)}</span>
+                    <span class="muted-text" style="font-size:0.8rem;">${esc(c.description)}</span>
                   </button>`
               )
               .join("")}
           </div>
           <button type="button" class="btn btn-3d" id="confirm-cake-btn" style="margin-top:22px;">
-            Continue with ${esc(chosen.name)} ✨ →
+            Prepare ${esc(chosen.name)} ✨ →
           </button>
         </div>
       `;
       stage.querySelectorAll("[data-pickcake]").forEach((btn) => {
         btn.addEventListener("click", () => {
           sfx.playEvent("button_tap");
-          chosen = cakes.find((c) => c.cake_key === btn.dataset.pickcake) || chosen;
+          chosen = visibleCakes.find((c) => c.cake_key === btn.dataset.pickcake) || chosen;
           draw();
         });
       });
       stage.querySelector("#confirm-cake-btn").addEventListener("click", () => {
         sfx.playChime();
-        phase = "present";
-        draw();
-      });
-      return;
-    }
-
-    if (phase === "present") {
-      stage.innerHTML = `
-        <div class="surface-card guest-card ${panelCls}" style="max-width:680px;">
-          <span class="ribbon-pill">🎂 ${esc(chosen.name.toUpperCase())}</span>
-          <h2 class="serif-heading" style="font-size:2.05rem;margin-top:12px;">
-            ${esc(formatSlideText(intro.cake_assemble_heading || "Your Birthday Cake 🎂", exp))}
-          </h2>
-          <p class="muted-text" style="margin:6px 0 10px;">
-            ${esc(chosen.description || "Choose how you would like to prepare and light your birthday cake!")}
-          </p>
-          <div class="cake-interactive-stage" style="width:min(380px,88vw);margin:10px auto 18px;">
-            ${renderCakeVisual(chosen, { size: 335, candlesLit: true, cutStage: 0, requiredCuts })}
-          </div>
-          ${
-            assemblyEnabled
-              ? `<div style="display:flex;justify-content:center;gap:12px;flex-wrap:wrap;">
-                   <button type="button" class="btn btn-3d" id="btn-asm-manual">
-                     Option A: Assemble My Cake ✨
-                   </button>
-                   <button type="button" class="btn btn-3d-soft" id="btn-asm-auto">
-                     Option B: Assemble Automatically ⚡
-                   </button>
-                 </div>`
-              : `<button type="button" class="btn btn-3d" id="btn-present-candles">
-                   Make a Wish &amp; Light Candles 🕯️ →
-                 </button>`
-          }
-        </div>
-      `;
-
-      stage.querySelector("#btn-asm-manual")?.addEventListener("click", () => {
-        sfx.playChime();
-        asmMode = "manual";
-        manualStep = 1;
-        assemblyDone = false;
-        phase = "assemble";
-        draw();
-      });
-      stage.querySelector("#btn-asm-auto")?.addEventListener("click", () => {
-        sfx.playChime();
-        asmMode = "auto";
-        assemblyDone = false;
-        phase = "assemble";
-        draw();
-      });
-      stage.querySelector("#btn-present-candles")?.addEventListener("click", () => {
-        sfx.playChime();
-        phase = "candles";
+        phase = assemblyEnabled ? "assemble" : "decorate";
         draw();
       });
       return;
     }
 
     if (phase === "assemble") {
-      if (asmMode === "manual") {
-        const totalManualSteps = chosen?.custom_image_url ? 3 : 5;
-        const finishedManual = manualStep >= totalManualSteps;
-        stage.innerHTML = `
-          <div class="surface-card guest-card ${panelCls}" style="max-width:660px;">
-            <p class="pink-label">ASSEMBLE MY CAKE · STEP ${manualStep} OF ${totalManualSteps}</p>
-            <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;">
-              ${finishedManual ? "Your birthday cake is ready! 🎂✨" : `Adding ${manualStepLabels[manualStep - 1] || "Next Layer"}...`}
-            </h2>
-            <p class="muted-text" style="margin:6px 0 8px;">
-              ${finishedManual ? "Every tier, frosting drip, sprinkle, and candle is set!" : "Tap below to add the next layer and watch it bounce into place!"}
-            </p>
-            <div class="cake-interactive-stage" style="width:min(370px,86vw);">
-              ${renderCakeAssemblySvg(chosen, 325, { manualStep })}
-            </div>
-            <div style="margin-top:8px;">
-              ${
-                finishedManual
-                  ? `<button type="button" class="btn btn-3d" id="asm-manual-done">Make a Wish &amp; Cut Cake 🕯️ →</button>`
-                  : `<button type="button" class="btn btn-3d" id="asm-next-layer">Add ${manualStepLabels[manualStep] || "Next Layer"} ✨</button>`
-              }
-            </div>
+      stage.innerHTML = `
+        <div class="surface-card guest-card ${panelCls}" style="max-width:660px;">
+          <span class="ribbon-pill">🎂 ${esc(chosen.name.toUpperCase())}</span>
+          <h2 class="serif-heading" style="font-size:1.95rem;margin-top:10px;">
+            ${esc(formatSlideText(intro.cake_assemble_heading || "Your Birthday Cake 🎂", exp))}
+          </h2>
+          <p class="muted-text" style="margin:6px 0 10px;">
+            Building your ${esc(chosen.name)} layer by layer from the bottom up...
+          </p>
+          <div class="cake-interactive-stage" style="width:min(380px,88vw);">
+            ${renderCakeAssemblySvg(chosen, 330, { includeCandles: false })}
           </div>
-        `;
-        stage.querySelector("#asm-next-layer")?.addEventListener("click", () => {
-          sfx.playChime();
-          manualStep += 1;
-          if (manualStep >= totalManualSteps) {
-            sfx.playCelebration();
-            launchConfetti(65);
+          <span class="ribbon-pill" style="font-size:0.84rem;">✨ Stacking layers, pouring icing &amp; sprinkles...</span>
+        </div>
+      `;
+      clearTimeout(assemblyTimer);
+      assemblyTimer = setTimeout(() => {
+        sfx.playChime();
+        phase = "decorate";
+        draw();
+      }, 2400);
+      return;
+    }
+
+    if (phase === "decorate") {
+      const decoOpts = getRelevantDecorations(chosen);
+      const isLit = candleState === "lit";
+      const isBlown = candleState === "extinguished";
+      const stageGlow = isLit
+        ? "filter:drop-shadow(0 0 22px rgba(251,191,36,0.35));"
+        : "";
+
+      stage.innerHTML = `
+        <div class="surface-card guest-card ${panelCls}" style="max-width:690px;">
+          <p class="pink-label">
+            ${isBlown ? "WISH MADE! ✨" : isLit ? "CLOSE YOUR EYES &amp; MAKE A WISH 🕯️" : "DECORATE &amp; PLACE CANDLES 🎂"}
+          </p>
+          <h2 class="serif-heading" style="font-size:1.9rem;margin-top:4px;">
+            ${
+              isBlown
+                ? "Candles blown out! Get ready to slice 🍰"
+                : isLit
+                  ? esc(formatSlideText(intro.cake_wish_heading || "Make a Birthday Wish ✨", exp))
+                  : `Decorate Your ${esc(chosen.name)} ✨`
+            }
+          </h2>
+          <p class="muted-text" style="margin:6px 0 8px;">
+            ${
+              isBlown
+                ? "Your wish is locked in — starting cake cutting..."
+                : isLit
+                  ? esc(formatSlideText(intro.cake_wish_instruction || "Close your eyes, make a wish, and blow out all the candles in one click.", exp))
+                  : "Tap the top of the cake to place candles, pick toppings below, then light the candles!"
+            }
+          </p>
+
+          <div class="cake-interactive-stage" id="cake-deco-stage"
+               style="width:min(380px,88vw);cursor:${candleState === "unlit" ? "crosshair" : "default"};${stageGlow}">
+            ${renderCakeVisual(chosen, {
+              size: 330,
+              candles,
+              candleState,
+              decorations,
+              showCandles: true,
+            })}
+          </div>
+
+          ${
+            candleState === "unlit"
+              ? `
+                <div style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin:6px 0 12px;">
+                  <button type="button" class="btn btn-soft btn-sm" id="candle-minus-btn" ${candles.length <= 1 ? "disabled" : ""}>− Candle</button>
+                  <span class="ribbon-pill" style="font-size:0.82rem;">🕯️ ${candles.length} ${candles.length === 1 ? "Candle" : "Candles"}</span>
+                  <button type="button" class="btn btn-soft btn-sm" id="candle-plus-btn" ${candles.length >= 7 ? "disabled" : ""}>+ Candle</button>
+                </div>
+                <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+                  ${decoOpts
+                    .map(
+                      (d) => `
+                        <button type="button" class="deco-pill-btn ${decorations.includes(d.id) ? "active" : ""}" data-deco="${esc(d.id)}">
+                          ${esc(d.label)}
+                        </button>`
+                    )
+                    .join("")}
+                </div>
+                <button type="button" class="btn btn-3d" id="light-candles-btn">
+                  Light Candles 🔥
+                </button>`
+              : isLit
+                ? `<button type="button" class="btn btn-3d" id="blow-candles-btn" style="margin-top:8px;">
+                     Blow Candles 🌬️
+                   </button>`
+                : `<button type="button" class="btn btn-3d" id="go-cut-cake-btn" style="margin-top:8px;">
+                     Cut the Cake 🔪 →
+                   </button>`
           }
-          draw();
+        </div>
+      `;
+
+      if (candleState === "unlit") {
+        const decoStage = stage.querySelector("#cake-deco-stage");
+        decoStage?.addEventListener("click", (e) => {
+          const pt = toStageCoords(decoStage, e.clientX, e.clientY);
+          // Place/adjust candle along the upper cake surface
+          if (pt.y <= 155) {
+            const clampedX = Math.round(Math.max(92, Math.min(228, pt.x)));
+            sfx.playEvent("button_tap");
+            if (candles.length < 7) {
+              candles = [...candles, { x: clampedX, colorIdx: candles.length }];
+            } else {
+              // Reposition nearest candle when at max
+              let nearestIdx = 0;
+              let minD = Infinity;
+              candles.forEach((c, idx) => {
+                const d = Math.abs(c.x - clampedX);
+                if (d < minD) {
+                  minD = d;
+                  nearestIdx = idx;
+                }
+              });
+              candles = candles.map((c, idx) => (idx === nearestIdx ? { ...c, x: clampedX } : c));
+            }
+            draw();
+          }
         });
-        stage.querySelector("#asm-manual-done")?.addEventListener("click", () => {
+
+        stage.querySelector("#candle-minus-btn")?.addEventListener("click", () => {
+          if (candles.length <= 1) return;
           sfx.playEvent("button_tap");
-          phase = "candles";
+          candles = candles.slice(0, -1);
           draw();
         });
+
+        stage.querySelector("#candle-plus-btn")?.addEventListener("click", () => {
+          if (candles.length >= 7) return;
+          sfx.playEvent("button_tap");
+          const presetPool = [142, 178, 108, 212, 160, 96, 224];
+          const nextX = presetPool.find((px) => candles.every((c) => Math.abs(c.x - px) > 12)) ?? (98 + candles.length * 20);
+          candles = [...candles, { x: Math.min(228, nextX), colorIdx: candles.length }];
+          draw();
+        });
+
+        stage.querySelectorAll("[data-deco]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            sfx.playEvent("button_tap");
+            const id = btn.dataset.deco;
+            decorations = decorations.includes(id)
+              ? decorations.filter((x) => x !== id)
+              : [...decorations, id];
+            draw();
+          });
+        });
+
+        stage.querySelector("#light-candles-btn")?.addEventListener("click", () => {
+          sfx.playChime();
+          candleState = "lit";
+          draw();
+        });
+      } else if (isLit) {
+        stage.querySelector("#blow-candles-btn")?.addEventListener("click", () => {
+          sfx.playCelebration();
+          candleState = "extinguished";
+          launchConfetti(85);
+          draw();
+          clearTimeout(blowTransitionTimer);
+          blowTransitionTimer = setTimeout(() => {
+            if (phase === "decorate") {
+              phase = "cut";
+              draw();
+            }
+          }, 1250);
+        });
+      } else {
+        stage.querySelector("#go-cut-cake-btn")?.addEventListener("click", () => {
+          clearTimeout(blowTransitionTimer);
+          phase = "cut";
+          draw();
+        });
+      }
+      return;
+    }
+
+    // phase === "cut" — Two-point interactive cutting line + knife animation + real slice separation
+    const slicesCount = cutLines.length + 1;
+    const statusText = point1
+      ? "Point 1 placed! Now click or tap Point 2 across the cake to make your cut."
+      : cutLines.length === 0
+        ? "Click or tap 2 points across the cake to cut your first slice!"
+        : `${cutLines.length} ${cutLines.length === 1 ? "cut" : "cuts"} made (${slicesCount} pieces)! Click 2 points to cut another slice or continue.`;
+
+    stage.innerHTML = `
+      <div class="surface-card guest-card ${panelCls}" style="max-width:690px;">
+        <p class="pink-label">INTERACTIVE CAKE CUTTING · ${cutLines.length} ${cutLines.length === 1 ? "CUT" : "CUTS"} MADE</p>
+        <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;">
+          ${esc(formatSlideText(intro.cake_cut_heading || "Cut the Birthday Cake 🔪🎂", exp))}
+        </h2>
+        <p class="muted-text" style="margin:6px 0 8px;font-weight:600;">
+          ${esc(statusText)}
+        </p>
+
+        <div class="cake-interactive-stage" id="cake-cut-stage" style="cursor:crosshair;width:min(390px,88vw);">
+          ${renderCakeVisual(chosen, {
+            size: 335,
+            candles,
+            candleState: "extinguished",
+            decorations,
+            cutLines,
+            showCandles: true,
+          })}
+          <svg class="cut-blade-svg" id="cut-guide-svg" viewBox="0 0 320 274" style="overflow:visible;">
+            <g id="cut-live-overlay">
+              ${
+                point1
+                  ? `<circle cx="${point1.x.toFixed(1)}" cy="${point1.y.toFixed(1)}" r="9" fill="rgba(236,35,128,0.22)" stroke="#EC2380" stroke-width="2" />
+                     <circle cx="${point1.x.toFixed(1)}" cy="${point1.y.toFixed(1)}" r="4" fill="#EC2380" />`
+                  : ""
+              }
+              <line id="cut-preview-line"
+                    x1="${point1 ? point1.x.toFixed(1) : 0}" y1="${point1 ? point1.y.toFixed(1) : 0}"
+                    x2="${point1 && hoverPt ? hoverPt.x.toFixed(1) : point1 ? point1.x.toFixed(1) : 0}"
+                    y2="${point1 && hoverPt ? hoverPt.y.toFixed(1) : point1 ? point1.y.toFixed(1) : 0}"
+                    stroke="#EC2380" stroke-width="3" stroke-dasharray="6 5" stroke-linecap="round"
+                    opacity="${point1 && hoverPt ? "0.9" : "0"}" />
+            </g>
+            <g id="cut-knife-group" style="display:none;">
+              <rect x="-44" y="-4" width="32" height="8" rx="4" fill="#EC2380" stroke="#9E0B4E" stroke-width="1" />
+              <path d="M-12,-4 L34,-3 Q46,-2 48,1 L-12,4 Z" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2" />
+              <line x1="-10" y1="-1" x2="36" y2="-1" stroke="#FFFFFF" stroke-width="1.4" opacity="0.8" />
+            </g>
+          </svg>
+        </div>
+
+        <div id="cut-feedback-msg" style="min-height:22px;font-size:0.86rem;font-weight:700;color:var(--primary-dark);margin-bottom:8px;">
+          ${esc(cutHint)}
+        </div>
+
+        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
+          ${
+            point1
+              ? `<button type="button" class="btn btn-soft btn-sm" id="reset-cut-pt1">Cancel Point 1 ↺</button>`
+              : ""
+          }
+          ${
+            cutLines.length > 0
+              ? `<button type="button" class="btn btn-3d" id="cake-done-next">Continue Celebration 🎉 →</button>`
+              : `<button type="button" class="btn btn-outline btn-sm" disabled style="opacity:0.55;">
+                   🔒 Click 2 points across cake to slice
+                 </button>`
+          }
+        </div>
+      </div>
+    `;
+
+    const area = stage.querySelector("#cake-cut-stage");
+    const previewLine = stage.querySelector("#cut-preview-line");
+    const knifeGroup = stage.querySelector("#cut-knife-group");
+    const msgEl = stage.querySelector("#cut-feedback-msg");
+
+    area.addEventListener("pointermove", (e) => {
+      if (!point1 || knifeBusy) return;
+      hoverPt = toStageCoords(area, e.clientX, e.clientY);
+      if (previewLine) {
+        previewLine.setAttribute("x2", hoverPt.x.toFixed(1));
+        previewLine.setAttribute("y2", hoverPt.y.toFixed(1));
+        previewLine.setAttribute("opacity", "0.9");
+      }
+    });
+
+    area.addEventListener("pointerdown", (e) => {
+      if (knifeBusy) return;
+      e.preventDefault();
+      const pt = toStageCoords(area, e.clientX, e.clientY);
+
+      if (!point1) {
+        point1 = pt;
+        hoverPt = pt;
+        cutHint = "";
+        sfx.playEvent("button_tap");
+        draw();
         return;
       }
 
-      stage.innerHTML = `
-        <div class="surface-card guest-card ${panelCls}" style="max-width:660px;">
-          <p class="pink-label">AUTOMATIC CAKE ASSEMBLY ✨</p>
-          <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;" id="asm-heading">
-            ${assemblyDone ? "Your birthday cake is ready! 🎂✨" : `Assembling ${esc(chosen.name)}...`}
-          </h2>
-          <p class="muted-text" style="margin:6px 0 8px;" id="asm-sub">
-            ${assemblyDone ? "Every layer, drip, sprinkle, and candle is set!" : "Watch each layer fall into place with frosting and candles."}
-          </p>
-          <div class="cake-interactive-stage" style="width:min(370px,86vw);">
-            ${assemblyDone ? renderCakeVisual(chosen, { size: 325, candlesLit: true, cutStage: 0, requiredCuts }) : renderCakeAssemblySvg(chosen, 325)}
-          </div>
-          <div id="asm-actions" style="min-height:54px;">
-            ${
-              assemblyDone
-                ? `<button type="button" class="btn btn-3d" id="asm-to-candles">Make a Wish &amp; Cut Cake 🕯️ →</button>`
-                : `<span class="ribbon-pill" style="font-size:0.84rem;">✨ Stacking tiers, pouring frosting &amp; lighting candles...</span>`
-            }
-          </div>
-        </div>
-      `;
-
-      if (!assemblyDone) {
-        clearTimeout(assemblyTimer);
-        assemblyTimer = setTimeout(() => {
-          assemblyDone = true;
-          sfx.playCelebration();
-          launchConfetti(60);
-          draw();
-        }, 3150);
-      } else {
-        stage.querySelector("#asm-to-candles")?.addEventListener("click", () => {
-          sfx.playEvent("button_tap");
-          phase = "candles";
-          draw();
-        });
+      const dist = Math.hypot(pt.x - point1.x, pt.y - point1.y);
+      if (dist < 28) {
+        cutHint = "Pick a second point further across the cake!";
+        if (msgEl) msgEl.textContent = cutHint;
+        return;
       }
-      return;
-    }
 
-    if (phase === "candles") {
-      stage.innerHTML = `
-        <div class="surface-card guest-card ${panelCls}">
-          <p class="pink-label">CLOSE YOUR EYES &amp; MAKE A WISH</p>
-          <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;">
-            ${esc(formatSlideText(intro.cake_wish_heading || "Make a Birthday Wish ✨", exp))}
-          </h2>
-          <p class="muted-text" style="margin:6px 0 10px;">
-            ${esc(formatSlideText(intro.cake_wish_instruction || "Close your eyes, make a wish, and blow out the candles.", exp))}
-          </p>
-          <div class="cake-interactive-stage" style="width:min(360px,86vw);">
-            ${renderCakeVisual(chosen, { size: 315, candlesLit: true, cutStage: 0, requiredCuts })}
-          </div>
-          <button type="button" class="btn btn-3d" id="blow-candles-btn">Blow Out Candles 🕯️</button>
-        </div>
-      `;
-      stage.querySelector("#blow-candles-btn").addEventListener("click", () => {
-        sfx.playChime();
-        cutsDone = 0;
-        cutHint = "";
-        phase = "cut";
+      if (!doesCutCrossCake(point1.x, point1.y, pt.x, pt.y)) {
+        cutHint = "Make sure the cutting line passes across the cake!";
+        if (msgEl) msgEl.textContent = cutHint;
+        point1 = null;
+        hoverPt = null;
         draw();
-      });
-      return;
-    }
+        return;
+      }
 
-    if (phase === "cut") {
-      const nextCutPct = (() => {
-        if (requiredCuts === 1) return 50;
-        if (requiredCuts === 2) return cutsDone === 0 ? 40 : 60;
-        const start = 29;
-        const end = 71;
-        return Math.round(start + ((end - start) * cutsDone) / (requiredCuts - 1));
-      })();
+      // Animate the cake knife sliding across the chosen cut line, then separate the slice
+      const pStart = point1;
+      const pEnd = pt;
+      knifeBusy = true;
+      cutHint = "";
+      if (previewLine) previewLine.setAttribute("opacity", "0");
+      knifeGroup.style.display = "block";
+      const deg = (Math.atan2(pEnd.y - pStart.y, pEnd.x - pStart.x) * 180) / Math.PI;
+      const startTime = performance.now();
+      const duration = 380;
 
-      stage.innerHTML = `
-        <div class="surface-card guest-card ${panelCls}">
-          <p class="pink-label">CAKE SLICING · ${cutsDone} OF ${requiredCuts} ${requiredCuts === 1 ? "CUT" : "CUTS"}</p>
-          <h2 class="serif-heading" style="font-size:1.95rem;margin-top:4px;">
-            ${esc(formatSlideText(intro.cake_cut_heading || "Cut the Birthday Cake 🔪🎂", exp))}
-          </h2>
-          <div class="cut-progress-pills">
-            ${Array.from({ length: requiredCuts }, (_, i) => `
-              <span class="cut-step-pill ${i < cutsDone ? "done" : i === cutsDone ? "active" : ""}">
-                ${i < cutsDone ? `✓ Slice ${i + 1}` : `Cut ${i + 1}`}
-              </span>
-            `).join("")}
-          </div>
-          <p class="muted-text" style="margin:6px 0 6px;font-weight:600;">
-            ${esc(formatSlideText(intro.cake_cut_instruction || "Swipe horizontally across the cake to cut a slice!", exp))}
-          </p>
-
-          <div class="cake-interactive-stage" id="cake-swipe-area" style="cursor:ew-resize;width:min(380px,88vw);">
-            ${renderCakeVisual(chosen, { size: 325, candlesLit: false, cutStage: cutsDone, requiredCuts })}
-            <div style="position:absolute;top:12%;bottom:14%;left:${nextCutPct}%;width:0;border-left:3px dashed rgba(236,35,128,0.82);pointer-events:none;animation:pulseOpacity 1.4s ease-in-out infinite;"></div>
-            <svg class="cut-blade-svg" id="cut-blade-svg" viewBox="0 0 360 300" preserveAspectRatio="none">
-              <path id="cut-blade-path" d="" fill="none" stroke="#EC2380" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9" />
-              <path id="cut-blade-glow" d="" fill="none" stroke="#FDE68A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </div>
-
-          <div id="cut-feedback-msg" style="min-height:22px;font-size:0.88rem;font-weight:700;color:var(--primary-dark);">
-            ${esc(cutHint)}
-          </div>
-          <button type="button" class="btn btn-outline btn-sm" disabled style="margin-top:10px;opacity:0.55;">
-            🔒 Complete ${requiredCuts - cutsDone} more ${requiredCuts - cutsDone === 1 ? "cut" : "cuts"} to Continue (${cutsDone} / ${requiredCuts})
-          </button>
-        </div>
-      `;
-
-      const area = stage.querySelector("#cake-swipe-area");
-      const bladePath = stage.querySelector("#cut-blade-path");
-      const bladeGlow = stage.querySelector("#cut-blade-glow");
-      const msgEl = stage.querySelector("#cut-feedback-msg");
-
-      let activePointer = null;
-      let points = [];
-
-      const toSvgCoords = (clientX, clientY) => {
-        const rect = area.getBoundingClientRect();
-        return {
-          x: ((clientX - rect.left) / rect.width) * 360,
-          y: ((clientY - rect.top) / rect.height) * 300,
-          cx: clientX,
-          cy: clientY,
-        };
+      const animateKnife = (now) => {
+        const t = Math.min(1, (now - startTime) / duration);
+        const eased = 1 - Math.pow(1 - t, 2);
+        const kx = pStart.x + (pEnd.x - pStart.x) * eased;
+        const ky = pStart.y + (pEnd.y - pStart.y) * eased;
+        knifeGroup.setAttribute("transform", `translate(${kx.toFixed(1)},${ky.toFixed(1)}) rotate(${deg.toFixed(1)})`);
+        if (t < 1) {
+          knifeRaf = requestAnimationFrame(animateKnife);
+        } else {
+          knifeGroup.style.display = "none";
+          knifeBusy = false;
+          cutLines = [...cutLines, { x1: pStart.x, y1: pStart.y, x2: pEnd.x, y2: pEnd.y }];
+          point1 = null;
+          hoverPt = null;
+          sfx.playEvent("cake_cut");
+          const midCx = (pStart.cx + pEnd.cx) / 2;
+          const midCy = (pStart.cy + pEnd.cy) / 2;
+          launchPopParticles(midCx, midCy, "#EBCB75");
+          if (cutLines.length === 1) {
+            launchConfetti(110);
+          }
+          draw();
+        }
       };
+      knifeRaf = requestAnimationFrame(animateKnife);
+    });
 
-      const renderStroke = () => {
-        if (points.length < 2) {
-          bladePath.setAttribute("d", "");
-          bladeGlow.setAttribute("d", "");
-          return;
-        }
-        const d = points.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
-        bladePath.setAttribute("d", d);
-        bladeGlow.setAttribute("d", d);
-      };
+    stage.querySelector("#reset-cut-pt1")?.addEventListener("click", () => {
+      point1 = null;
+      hoverPt = null;
+      cutHint = "";
+      draw();
+    });
 
-      area.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        activePointer = e.pointerId;
-        try {
-          area.setPointerCapture(e.pointerId);
-        } catch {
-          // ignore
-        }
-        points = [toSvgCoords(e.clientX, e.clientY)];
-        renderStroke();
-      });
-
-      area.addEventListener("pointermove", (e) => {
-        if (activePointer !== e.pointerId) return;
-        e.preventDefault();
-        points.push(toSvgCoords(e.clientX, e.clientY));
-        renderStroke();
-      });
-
-      const finishStroke = (e) => {
-        if (activePointer !== e.pointerId) return;
-        activePointer = null;
-        if (points.length < 2) {
-          cutHint = "Swipe smoothly side-to-side across the cake!";
-          msgEl.textContent = cutHint;
-          points = [];
-          renderStroke();
-          return;
-        }
-        const first = points[0];
-        const last = points[points.length - 1];
-        const dx = Math.abs(last.cx - first.cx);
-        const dy = Math.abs(last.cy - first.cy);
-        const dist = Math.hypot(dx, dy);
-
-        if (dist < 48 || dx < 36) {
-          cutHint = "Swipe a full horizontal stroke across the cake to make a vertical slice!";
-          msgEl.textContent = cutHint;
-          points = [];
-          renderStroke();
-          return;
-        }
-
-        const mid = points[Math.floor(points.length / 2)];
-        launchPopParticles(mid.cx, mid.cy, "#EBCB75");
-        sfx.playEvent("cake_cut");
-        cutHint = "";
-        cutsDone += 1;
-
-        if (cutsDone >= requiredCuts) {
-          phase = "done";
-          launchConfetti(140);
-        }
-        draw();
-      };
-
-      area.addEventListener("pointerup", finishStroke);
-      area.addEventListener("pointercancel", () => {
-        activePointer = null;
-        points = [];
-        renderStroke();
-      });
-      return;
-    }
-
-    // phase === "done"
-    stage.innerHTML = `
-      <div class="surface-card guest-card ${panelCls}">
-        <p class="pink-label">${requiredCuts} / ${requiredCuts} SLICES CUT! 🎉</p>
-        <h2 class="serif-heading" style="font-size:2.05rem;margin-top:4px;">
-          ${esc(formatSlideText(intro.cake_done_heading || "Yay! The cake is sliced! 🍰✨", exp))}
-        </h2>
-        <p class="muted-text" style="margin:6px 0 12px;">
-          ${esc(formatSlideText(intro.cake_done_message || "Fresh birthday cake slices ready to share — your birthday wish is on its way!", exp))}
-        </p>
-        <div class="cake-interactive-stage" style="width:min(380px,88vw);">
-          ${renderCakeVisual(chosen, { size: 325, candlesLit: false, cutStage: requiredCuts, requiredCuts })}
-        </div>
-        <button type="button" class="btn btn-3d" id="cake-done-next">Continue Surprise ✨ →</button>
-      </div>
-    `;
-    stage.querySelector("#cake-done-next").addEventListener("click", () => {
-      sfx.playEvent("button_tap");
+    stage.querySelector("#cake-done-next")?.addEventListener("click", () => {
+      sfx.playChime();
       onNext();
     });
   }
 
   draw();
-  return () => clearTimeout(assemblyTimer);
+  return () => {
+    clearTimeout(assemblyTimer);
+    clearTimeout(blowTransitionTimer);
+    cancelAnimationFrame(knifeRaf);
+  };
 }
 
 // ---------------------------------------------------------------------------

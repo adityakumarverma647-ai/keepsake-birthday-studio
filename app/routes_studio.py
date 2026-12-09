@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta, timezone
 import json
 import secrets
+import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 
+from app import config as app_config
 from app.config import ALLOWED_ORIGINS, COOKIE_SECURE, PASSWORD_RESET_EXPIRE_MINUTES, PUBLIC_BASE_URL
-from app.database import create_default_project_children, db_session, utcnow_iso
+from app.database import create_default_project_children, db_session, parse_json_col, utcnow_iso
 from app.email_service import (
     EmailDeliveryError,
     EmailNotConfiguredError,
@@ -73,6 +75,17 @@ from app.storage import (
     save_project_image,
     save_project_video,
 )
+from app.supabase_auth import (
+    is_supabase_auth_enabled,
+    supabase_admin_create_user,
+    supabase_admin_find_user_by_email,
+    supabase_get_user_from_access_token,
+    supabase_send_recovery_email,
+    supabase_sign_in,
+    supabase_sign_up,
+    supabase_update_password_with_access_token,
+    supabase_verify_recovery_token_hash,
+)
 
 router = APIRouter(prefix="/api", tags=["studio"])
 
@@ -135,31 +148,48 @@ def _mask_email(email: str) -> str:
 def auth_status(request: Request):
     with db_session() as conn:
         user_count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
-    current_user = get_optional_studio_user(request)
+        current_user = get_optional_studio_user(request, conn=conn)
     email_status = get_email_provider_status()
+    sb_auth = is_supabase_auth_enabled()
     return {
         "needs_setup": user_count == 0,
         "authenticated": current_user is not None,
         "user": current_user,
-        "email_configured": email_status["configured"],
-        "email_provider": email_status["provider"],
-        "missing_email_vars": email_status["missing_vars"],
+        "supabase_auth_enabled": sb_auth,
+        "email_configured": sb_auth or email_status["configured"],
+        "email_provider": "supabase" if sb_auth else email_status["provider"],
+        "missing_email_vars": [] if sb_auth else email_status["missing_vars"],
     }
 
 
 @router.post("/auth/setup")
 def auth_setup(payload: AuthSetupRequest, response: Response):
+    email = payload.email.strip().lower()
+    name = payload.display_name.strip()
+    now = utcnow_iso()
     with db_session() as conn:
         existing = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         if existing > 0:
             raise HTTPException(status_code=400, detail="Creator account already exists. Please sign in.")
         user_id = str(uuid.uuid4())
-        email = payload.email.strip().lower()
-        name = payload.display_name.strip()
-        now = utcnow_iso()
+        pw_hash = hash_secret(payload.password)
+        if is_supabase_auth_enabled():
+            existing_sb = supabase_admin_find_user_by_email(email)
+            if existing_sb and existing_sb.get("id"):
+                user_id = existing_sb["id"]
+            else:
+                created = supabase_admin_create_user(
+                    email=email,
+                    password=payload.password,
+                    display_name=name,
+                    user_id=user_id,
+                    email_confirm=True,
+                )
+                user_id = created.get("id") or user_id
+            pw_hash = ""
         conn.execute(
             "INSERT INTO users (id, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'admin', ?)",
-            (user_id, email, name, hash_secret(payload.password), now),
+            (user_id, email, name, pw_hash, now),
         )
     _set_studio_cookie(response, user_id, email)
     return {
@@ -168,7 +198,7 @@ def auth_setup(payload: AuthSetupRequest, response: Response):
 
 
 @router.post("/auth/signup", status_code=status.HTTP_201_CREATED)
-def auth_signup(payload: AuthSignupRequest, response: Response):
+def auth_signup(payload: AuthSignupRequest, request: Request, response: Response):
     email = payload.email.strip().lower()
     name = payload.display_name.strip()
     if "@" not in email or "." not in email.split("@", 1)[1]:
@@ -182,32 +212,122 @@ def auth_signup(payload: AuthSignupRequest, response: Response):
         existing = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
         if existing:
             raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
         user_id = str(uuid.uuid4())
         now = utcnow_iso()
+        requires_confirmation = False
+
+        if is_supabase_auth_enabled():
+            base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+            sb_res = supabase_sign_up(
+                email=email,
+                password=payload.password,
+                display_name=name,
+                redirect_to=f"{base_url}/studio",
+            )
+            sb_user = sb_res.get("user") or {}
+            user_id = sb_user.get("id") or user_id
+            requires_confirmation = not bool(sb_res.get("access_token") or sb_res.get("session"))
+            pw_hash = ""
+        else:
+            pw_hash = hash_secret(payload.password)
+
         # Public registration always assigns 'manager' role — never 'admin'.
         conn.execute(
             "INSERT INTO users (id, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'manager', ?)",
-            (user_id, email, name, hash_secret(payload.password), now),
+            (user_id, email, name, pw_hash, now),
         )
-    _set_studio_cookie(response, user_id, email)
+
+    if not requires_confirmation:
+        _set_studio_cookie(response, user_id, email)
     return {
-        "user": {"id": user_id, "email": email, "display_name": name, "role": "manager", "created_at": now}
+        "requires_confirmation": requires_confirmation,
+        "message": (
+            "Manager account created! Please check your email to confirm your address before signing in."
+            if requires_confirmation
+            else "Manager account created!"
+        ),
+        "user": {"id": user_id, "email": email, "display_name": name, "role": "manager", "created_at": now},
     }
 
 
 @router.post("/auth/login")
 def auth_login(payload: AuthLoginRequest, response: Response):
     email = payload.email.strip().lower()
-    with db_session() as conn:
-        user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-    if not user or not verify_secret(payload.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if is_supabase_auth_enabled():
+        with db_session() as conn:
+            local_user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        try:
+            sb_session = supabase_sign_in(email, payload.password)
+        except HTTPException as auth_exc:
+            # Seamless bridge for existing/migrated users whose Argon2 hash has not synced to Supabase Auth yet
+            if (
+                auth_exc.status_code == 401
+                and local_user
+                and local_user["password_hash"]
+                and verify_secret(payload.password, local_user["password_hash"])
+            ):
+                existing_sb = supabase_admin_find_user_by_email(email)
+                if not existing_sb:
+                    supabase_admin_create_user(
+                        email=email,
+                        password=payload.password,
+                        display_name=local_user["display_name"],
+                        user_id=local_user["id"],
+                        email_confirm=True,
+                    )
+                sb_session = supabase_sign_in(email, payload.password)
+                with db_session() as conn:
+                    conn.execute("UPDATE users SET password_hash = '' WHERE id = ?", (local_user["id"],))
+            else:
+                raise
+
+        sb_user = sb_session.get("user") or {}
+        sb_uid = sb_user.get("id") or (local_user["id"] if local_user else str(uuid.uuid4()))
+        sb_meta = sb_user.get("user_metadata") or {}
+        sb_name = (sb_meta.get("display_name") or "").strip() or email.split("@", 1)[0]
+        with db_session() as conn:
+            user = conn.execute("SELECT * FROM users WHERE id = ? OR email = ?", (sb_uid, email)).fetchone()
+            if not user:
+                now = utcnow_iso()
+                conn.execute(
+                    "INSERT INTO users (id, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, '', 'manager', ?)",
+                    (sb_uid, email, sb_name, now),
+                )
+                user = conn.execute("SELECT * FROM users WHERE id = ?", (sb_uid,)).fetchone()
+    else:
+        with db_session() as conn:
+            user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not user or not verify_secret(payload.password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
     _set_studio_cookie(response, user["id"], user["email"])
     return {"user": _user_payload(user)}
 
 
 @router.post("/auth/forgot-password")
 def auth_forgot_password(payload: ForgotPasswordRequest, request: Request):
+    email = payload.email.strip().lower()
+    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+
+    if is_supabase_auth_enabled():
+        with db_session() as conn:
+            local_user = conn.execute("SELECT id, email, display_name FROM users WHERE email = ?", (email,)).fetchone()
+        # Ensure a migrated legacy user exists in Supabase Auth so recovery email actually sends
+        if local_user and not supabase_admin_find_user_by_email(email):
+            supabase_admin_create_user(
+                email=email,
+                password=secrets.token_urlsafe(32),
+                display_name=local_user["display_name"],
+                user_id=local_user["id"],
+                email_confirm=True,
+            )
+        supabase_send_recovery_email(email, redirect_to=f"{base_url}/studio/reset-password")
+        return {
+            "ok": True,
+            "message": "If an account exists for that email, a password reset link has been sent.",
+        }
+
     email_status = get_email_provider_status()
     if not email_status["configured"]:
         missing_str = ", ".join(email_status["missing_vars"])
@@ -215,11 +335,10 @@ def auth_forgot_password(payload: ForgotPasswordRequest, request: Request):
             status_code=503,
             detail=(
                 f"Password reset email is not configured yet. Missing environment variables: {missing_str} "
-                "(or set RESEND_API_KEY and EMAIL_FROM)."
+                "(or configure Supabase Auth with SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY)."
             ),
         )
 
-    email = payload.email.strip().lower()
     with db_session() as conn:
         user = conn.execute("SELECT id, email, display_name FROM users WHERE email = ?", (email,)).fetchone()
         if not user:
@@ -247,7 +366,6 @@ def auth_forgot_password(payload: ForgotPasswordRequest, request: Request):
             (token_id, user["id"], token_digest, expires_iso, now_iso),
         )
 
-    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
     reset_url = f"{base_url}/studio/reset-password?token={raw_token}"
 
     try:
@@ -271,7 +389,23 @@ def auth_forgot_password(payload: ForgotPasswordRequest, request: Request):
 
 
 @router.get("/auth/reset-password/verify")
-def auth_verify_reset_token(token: str = Query(..., min_length=10, max_length=500)):
+def auth_verify_reset_token(
+    token: str = Query(default="", max_length=500),
+    access_token: str = Query(default="", max_length=4096),
+    token_hash: str = Query(default="", max_length=500),
+):
+    if access_token.strip() and is_supabase_auth_enabled():
+        sb_user = supabase_get_user_from_access_token(access_token.strip())
+        if not sb_user:
+            return {"valid": False, "detail": "This password reset link is invalid or has expired."}
+        return {"valid": True, "email_hint": _mask_email(sb_user.get("email") or "")}
+
+    if token_hash.strip() and is_supabase_auth_enabled():
+        return {"valid": True, "email_hint": ""}
+
+    if not token.strip():
+        return {"valid": False, "detail": "Missing password reset token."}
+
     token_digest = hash_reset_token(token.strip())
     now_iso = utcnow_iso()
     with db_session() as conn:
@@ -293,6 +427,35 @@ def auth_verify_reset_token(token: str = Query(..., min_length=10, max_length=50
 def auth_reset_password(payload: ResetPasswordRequest, response: Response):
     if payload.new_password != payload.confirm_password:
         raise HTTPException(status_code=400, detail="New password and confirm password do not match.")
+
+    if (payload.access_token.strip() or payload.token_hash.strip()) and is_supabase_auth_enabled():
+        access_token = payload.access_token.strip()
+        if not access_token and payload.token_hash.strip():
+            access_token = supabase_verify_recovery_token_hash(payload.token_hash.strip())
+        sb_user = supabase_update_password_with_access_token(access_token, payload.new_password)
+        sb_uid = sb_user.get("id") or ""
+        sb_email = (sb_user.get("email") or "").strip().lower()
+        sb_name = (
+            ((sb_user.get("user_metadata") or {}).get("display_name") or "").strip()
+            or sb_email.split("@", 1)[0]
+            or "Creator"
+        )
+        with db_session() as conn:
+            user = conn.execute("SELECT * FROM users WHERE id = ? OR email = ?", (sb_uid, sb_email)).fetchone()
+            if not user:
+                conn.execute(
+                    "INSERT INTO users (id, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, '', 'manager', ?)",
+                    (sb_uid or str(uuid.uuid4()), sb_email, sb_name, utcnow_iso()),
+                )
+                user = conn.execute("SELECT * FROM users WHERE email = ?", (sb_email,)).fetchone()
+            else:
+                conn.execute("UPDATE users SET password_hash = '' WHERE id = ?", (user["id"],))
+                user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        _set_studio_cookie(response, user["id"], user["email"])
+        return {"ok": True, "user": _user_payload(user)}
+
+    if not payload.token.strip():
+        raise HTTPException(status_code=400, detail="Missing or invalid password reset token.")
 
     token_digest = hash_reset_token(payload.token.strip())
     now_iso = utcnow_iso()
@@ -351,39 +514,44 @@ def get_studio_catalog(user: Dict[str, Any] = Depends(require_studio_user)):
 # Projects Dashboard CRUD
 # ---------------------------------------------------------------------------
 
+_IDEM_LOCKS_GUARD = threading.Lock()
+_IDEM_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_idem_lock(owner_id: str, idem_key: str) -> threading.Lock:
+    composite = f"{owner_id}:{idem_key}"
+    with _IDEM_LOCKS_GUARD:
+        if len(_IDEM_LOCKS) > 512:
+            _IDEM_LOCKS.clear()
+        lock = _IDEM_LOCKS.get(composite)
+        if lock is None:
+            lock = threading.Lock()
+            _IDEM_LOCKS[composite] = lock
+        return lock
+
+
 @router.get("/projects")
 def list_projects(
     q: str = Query(default="", max_length=100),
     status_filter: str = Query(default="all", alias="status"),
     user: Dict[str, Any] = Depends(require_studio_user),
 ):
+    select_cols = """
+        SELECT p.id, p.slug, p.status, p.recipient_name, p.recipient_nickname,
+               p.greeting_name, p.creator_name, p.relationship_category, p.relationship_label,
+               p.birthday_date, p.age, p.thumbnail_url, p.password_mode, p.password_hash,
+               p.published_at, p.created_at, p.updated_at,
+               (SELECT COUNT(*) FROM gallery_photos gp WHERE gp.project_id = p.id) AS photo_count,
+               (SELECT COUNT(*) FROM balloon_messages bm WHERE bm.project_id = p.id) AS balloon_count,
+               (SELECT gp.thumbnail_url FROM gallery_photos gp WHERE gp.project_id = p.id ORDER BY gp.sort_order, gp.created_at LIMIT 1) AS first_photo_thumb
+        FROM birthday_projects p
+    """
     with db_session() as conn:
         if user.get("role") == "admin":
-            rows = conn.execute(
-                """
-                SELECT p.id, p.slug, p.status, p.recipient_name, p.recipient_nickname,
-                       p.greeting_name, p.creator_name, p.relationship_category, p.relationship_label,
-                       p.birthday_date, p.age, p.thumbnail_url, p.password_mode, p.password_hash,
-                       p.published_at, p.created_at, p.updated_at,
-                       (SELECT COUNT(*) FROM gallery_photos gp WHERE gp.project_id = p.id) AS photo_count,
-                       (SELECT COUNT(*) FROM balloon_messages bm WHERE bm.project_id = p.id) AS balloon_count
-                FROM birthday_projects p
-                ORDER BY p.updated_at DESC
-                """
-            ).fetchall()
+            rows = conn.execute(f"{select_cols} ORDER BY p.updated_at DESC").fetchall()
         else:
             rows = conn.execute(
-                """
-                SELECT p.id, p.slug, p.status, p.recipient_name, p.recipient_nickname,
-                       p.greeting_name, p.creator_name, p.relationship_category, p.relationship_label,
-                       p.birthday_date, p.age, p.thumbnail_url, p.password_mode, p.password_hash,
-                       p.published_at, p.created_at, p.updated_at,
-                       (SELECT COUNT(*) FROM gallery_photos gp WHERE gp.project_id = p.id) AS photo_count,
-                       (SELECT COUNT(*) FROM balloon_messages bm WHERE bm.project_id = p.id) AS balloon_count
-                FROM birthday_projects p
-                WHERE p.owner_id = ?
-                ORDER BY p.updated_at DESC
-                """,
+                f"{select_cols} WHERE p.owner_id = ? ORDER BY p.updated_at DESC",
                 (user["id"],),
             ).fetchall()
 
@@ -396,14 +564,7 @@ def list_projects(
                 haystack = f"{r['recipient_name']} {r['recipient_nickname']} {r['slug']} {r['relationship_label']}".lower()
                 if search_q not in haystack:
                     continue
-            thumb = r["thumbnail_url"]
-            if not thumb:
-                first_photo = conn.execute(
-                    "SELECT thumbnail_url FROM gallery_photos WHERE project_id = ? ORDER BY sort_order, created_at LIMIT 1",
-                    (r["id"],),
-                ).fetchone()
-                if first_photo:
-                    thumb = first_photo["thumbnail_url"]
+            thumb = r["thumbnail_url"] or r["first_photo_thumb"] or ""
             items.append(
                 {
                     "id": r["id"],
@@ -432,48 +593,96 @@ def list_projects(
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
 def create_project(
     payload: ProjectCreateRequest,
+    request: Request,
+    response: Response,
     user: Dict[str, Any] = Depends(require_studio_user),
 ):
+    idem_key = (request.headers.get("Idempotency-Key") or "").strip()[:120]
     project_id = str(uuid.uuid4())
     now = utcnow_iso()
-    ensure_project_media_dirs(project_id)
+    zero_audio = {
+        "used_bytes": 0,
+        "max_track_bytes": app_config.MAX_AUDIO_BYTES,
+        "max_sfx_bytes": 5 * 1024 * 1024,
+    }
 
-    with db_session() as conn:
-        slug_seed = payload.slug or payload.recipient_name or f"surprise-{project_id[:6]}"
-        slug = generate_unique_slug(conn, slug_seed)
-        conn.execute(
-            """
-            INSERT INTO birthday_projects (
-                id, owner_id, slug, status, recipient_name, recipient_nickname,
-                greeting_name, creator_name, relationship_category, relationship_label,
-                birthday_date, age, thumbnail_url, password_mode, password_hint,
-                password_hash, created_at, updated_at
-            ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, '', 'none', '', '', ?, ?)
-            """,
-            (
+    def _run_create() -> Dict[str, Any]:
+        with db_session() as conn:
+            if idem_key:
+                existing_idem = conn.execute(
+                    "SELECT project_id FROM project_create_idempotency WHERE owner_id = ? AND idempotency_key = ?",
+                    (user["id"], idem_key),
+                ).fetchone()
+                if existing_idem:
+                    existing_proj = assemble_project(conn, existing_idem["project_id"])
+                    if existing_proj is not None:
+                        response.status_code = status.HTTP_200_OK
+                        return {"project": existing_proj, "deduplicated": True}
+                    conn.execute(
+                        "UPDATE project_create_idempotency SET project_id = ?, created_at = ? WHERE owner_id = ? AND idempotency_key = ?",
+                        (project_id, now, user["id"], idem_key),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO project_create_idempotency (owner_id, idempotency_key, project_id, created_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT (owner_id, idempotency_key) DO NOTHING
+                        """,
+                        (user["id"], idem_key, project_id, now),
+                    )
+                    if cur.rowcount == 0:
+                        winner = conn.execute(
+                            "SELECT project_id FROM project_create_idempotency WHERE owner_id = ? AND idempotency_key = ?",
+                            (user["id"], idem_key),
+                        ).fetchone()
+                        if winner:
+                            existing_proj = assemble_project(conn, winner["project_id"])
+                            if existing_proj is not None:
+                                response.status_code = status.HTTP_200_OK
+                                return {"project": existing_proj, "deduplicated": True}
+
+            ensure_project_media_dirs(project_id)
+            slug_seed = payload.slug or payload.recipient_name or f"surprise-{project_id[:6]}"
+            slug = generate_unique_slug(conn, slug_seed)
+            conn.execute(
+                """
+                INSERT INTO birthday_projects (
+                    id, owner_id, slug, status, recipient_name, recipient_nickname,
+                    greeting_name, creator_name, relationship_category, relationship_label,
+                    birthday_date, age, thumbnail_url, password_mode, password_hint,
+                    password_hash, created_at, updated_at
+                ) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, '', 'none', '', '', ?, ?)
+                """,
+                (
+                    project_id,
+                    user["id"],
+                    slug,
+                    payload.recipient_name.strip(),
+                    payload.recipient_nickname.strip(),
+                    payload.greeting_name.strip(),
+                    payload.creator_name.strip() or user["display_name"],
+                    payload.relationship_category,
+                    payload.relationship_label.strip() or "Best friend",
+                    payload.birthday_date.strip(),
+                    payload.age,
+                    now,
+                    now,
+                ),
+            )
+            create_default_project_children(
+                conn,
                 project_id,
-                user["id"],
-                slug,
-                payload.recipient_name.strip(),
-                payload.recipient_nickname.strip(),
-                payload.greeting_name.strip(),
-                payload.creator_name.strip() or user["display_name"],
-                payload.relationship_category,
-                payload.relationship_label.strip() or "Best friend",
-                payload.birthday_date.strip(),
-                payload.age,
-                now,
-                now,
-            ),
-        )
-        create_default_project_children(
-            conn,
-            project_id,
-            recipient_name=payload.recipient_name.strip(),
-            creator_name=payload.creator_name.strip() or user["display_name"],
-        )
-        project = assemble_project(conn, project_id)
-    return {"project": project}
+                recipient_name=payload.recipient_name.strip(),
+                creator_name=payload.creator_name.strip() or user["display_name"],
+            )
+            project = assemble_project(conn, project_id, audio_usage_override=zero_audio)
+            return {"project": project}
+
+    if idem_key:
+        with _get_idem_lock(user["id"], idem_key):
+            return _run_create()
+    return _run_create()
 
 
 @router.get("/projects/{project_id}")
@@ -563,7 +772,7 @@ def duplicate_project(project_id: str, user: Dict[str, Any] = Depends(require_st
 def delete_project(project_id: str, user: Dict[str, Any] = Depends(require_studio_user)):
     with db_session() as conn:
         _get_owned_project_row(conn, project_id, user["id"])
-        conn.execute("DELETE FROM birthday_projects WHERE id = ? AND owner_id = ?", (project_id, user["id"]))
+        conn.execute("DELETE FROM birthday_projects WHERE id = ?", (project_id,))
     delete_project_media(project_id)
     return {"ok": True}
 
@@ -640,13 +849,27 @@ def update_cakes(
         if payload.cakes is not None:
             if not payload.cakes:
                 raise HTTPException(status_code=400, detail="At least one cake option is required.")
+            selected_keys: List[str] = []
+            if payload.selected_cake_keys is not None:
+                selected_keys = list(dict.fromkeys(k.strip() for k in payload.selected_cake_keys if k and k.strip()))
+            elif payload.selected_cake_key:
+                selected_keys = [payload.selected_cake_key.strip()]
+            else:
+                selected_keys = [c.cake_key.strip() for c in payload.cakes if c.is_selected]
+            if len(selected_keys) > 2:
+                raise HTTPException(status_code=400, detail="You can select a maximum of 2 cakes per birthday project.")
+            if not selected_keys:
+                selected_keys = [payload.cakes[0].cake_key.strip()]
+            allow_choice = (
+                payload.allow_recipient_choice
+                if payload.allow_recipient_choice is not None
+                else (len(selected_keys) > 1)
+            )
+
             conn.execute("DELETE FROM cake_options WHERE project_id = ?", (project_id,))
             for idx, cake in enumerate(payload.cakes):
-                is_sel = (
-                    cake.cake_key == payload.selected_cake_key
-                    if payload.selected_cake_key
-                    else cake.is_selected
-                )
+                ck = cake.cake_key.strip()
+                is_sel = ck in selected_keys
                 conn.execute(
                     """
                     INSERT INTO cake_options (
@@ -657,26 +880,55 @@ def update_cakes(
                     (
                         cake.id or str(uuid.uuid4()),
                         project_id,
-                        cake.cake_key.strip(),
+                        ck,
                         cake.name.strip(),
                         cake.description.strip(),
                         cake.style_preset.strip(),
                         cake.custom_image_url.strip(),
                         1 if is_sel else 0,
-                        1 if payload.allow_recipient_choice else 0,
+                        1 if allow_choice else 0,
                         idx,
                     ),
                 )
-        else:
-            conn.execute(
-                "UPDATE cake_options SET allow_recipient_choice = ? WHERE project_id = ?",
-                (1 if payload.allow_recipient_choice else 0, project_id),
+        elif payload.selected_cake_keys is not None:
+            keys = list(dict.fromkeys(k.strip() for k in payload.selected_cake_keys if k and k.strip()))
+            if not keys:
+                raise HTTPException(status_code=400, detail="Please select at least 1 cake for this birthday project.")
+            if len(keys) > 2:
+                raise HTTPException(status_code=400, detail="You can select a maximum of 2 cakes per birthday project.")
+            existing_rows = conn.execute(
+                "SELECT cake_key FROM cake_options WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            valid_keys = {r["cake_key"] for r in existing_rows}
+            missing = [k for k in keys if k not in valid_keys]
+            if missing:
+                raise HTTPException(status_code=400, detail=f"Unknown cake option: {missing[0]}")
+            allow_choice = (
+                payload.allow_recipient_choice
+                if payload.allow_recipient_choice is not None
+                else (len(keys) > 1)
             )
+            conn.execute(
+                "UPDATE cake_options SET is_selected = 0, allow_recipient_choice = ? WHERE project_id = ?",
+                (1 if allow_choice else 0, project_id),
+            )
+            for k in keys:
+                conn.execute(
+                    "UPDATE cake_options SET is_selected = 1 WHERE project_id = ? AND cake_key = ?",
+                    (project_id, k),
+                )
+        else:
             if payload.selected_cake_key:
                 conn.execute("UPDATE cake_options SET is_selected = 0 WHERE project_id = ?", (project_id,))
                 conn.execute(
                     "UPDATE cake_options SET is_selected = 1 WHERE project_id = ? AND cake_key = ?",
-                    (project_id, payload.selected_cake_key),
+                    (project_id, payload.selected_cake_key.strip()),
+                )
+            if payload.allow_recipient_choice is not None:
+                conn.execute(
+                    "UPDATE cake_options SET allow_recipient_choice = ? WHERE project_id = ?",
+                    (1 if payload.allow_recipient_choice else 0, project_id),
                 )
         _touch_project(conn, project_id)
         project = assemble_project(conn, project_id)
@@ -701,12 +953,25 @@ async def upload_custom_cake(
             "SELECT COALESCE(MAX(sort_order), -1) AS m FROM cake_options WHERE project_id = ?",
             (project_id,),
         ).fetchone()["m"]
-        allow_choice_row = conn.execute(
-            "SELECT allow_recipient_choice FROM cake_options WHERE project_id = ? LIMIT 1",
+        selected_rows = conn.execute(
+            "SELECT id FROM cake_options WHERE project_id = ? AND is_selected = 1 ORDER BY sort_order, id",
             (project_id,),
-        ).fetchone()
-        allow_choice = allow_choice_row["allow_recipient_choice"] if allow_choice_row else 1
-        conn.execute("UPDATE cake_options SET is_selected = 0 WHERE project_id = ?", (project_id,))
+        ).fetchall()
+        # Preserve at most 1 existing selected cake so adding the custom cake keeps total selected <= 2.
+        if len(selected_rows) >= 2:
+            keep_id = selected_rows[0]["id"]
+            conn.execute(
+                "UPDATE cake_options SET is_selected = 0 WHERE project_id = ? AND id != ?",
+                (project_id, keep_id),
+            )
+            new_selected_count = 2
+        else:
+            new_selected_count = len(selected_rows) + 1
+        allow_choice = 1 if new_selected_count > 1 else 0
+        conn.execute(
+            "UPDATE cake_options SET allow_recipient_choice = ? WHERE project_id = ?",
+            (allow_choice, project_id),
+        )
         conn.execute(
             """
             INSERT INTO cake_options (
@@ -830,15 +1095,15 @@ def update_settings(
         existing = conn.execute(
             "SELECT * FROM project_settings WHERE project_id = ?", (project_id,)
         ).fetchone()
-        theme = {**DEFAULT_THEME_CONFIG, **(json.loads(existing["theme_config"]) if existing else {})}
-        anim = {**DEFAULT_ANIMATION_CONFIG, **(json.loads(existing["animation_config"]) if existing else {})}
-        order = json.loads(existing["section_order"]) if existing else list(DEFAULT_SECTION_ORDER)
-        intro = {**DEFAULT_INTRO_CONFIG, **(json.loads(existing["intro_config"]) if existing else {})}
-        final = {**DEFAULT_FINAL_CONFIG, **(json.loads(existing["final_config"]) if existing else {})}
+        theme = {**DEFAULT_THEME_CONFIG, **(parse_json_col(existing["theme_config"], {}) if existing else {})}
+        anim = {**DEFAULT_ANIMATION_CONFIG, **(parse_json_col(existing["animation_config"], {}) if existing else {})}
+        order = parse_json_col(existing["section_order"], list(DEFAULT_SECTION_ORDER)) if existing else list(DEFAULT_SECTION_ORDER)
+        intro = {**DEFAULT_INTRO_CONFIG, **(parse_json_col(existing["intro_config"], {}) if existing else {})}
+        final = {**DEFAULT_FINAL_CONFIG, **(parse_json_col(existing["final_config"], {}) if existing else {})}
         song_slide = {
             **DEFAULT_SONG_SLIDE_CONFIG,
             **(
-                json.loads(existing["song_slide_config"])
+                parse_json_col(existing["song_slide_config"], {})
                 if existing and "song_slide_config" in existing.keys() and existing["song_slide_config"]
                 else {}
             ),
@@ -1365,7 +1630,7 @@ async def upload_song_slide_audio(
         ).fetchone()
         cfg = {
             **DEFAULT_SONG_SLIDE_CONFIG,
-            **(json.loads(existing["song_slide_config"]) if existing and existing["song_slide_config"] else {}),
+            **(parse_json_col(existing["song_slide_config"], {}) if existing and existing["song_slide_config"] else {}),
         }
         old_path = cfg.get("file_path") or ""
 
@@ -1409,7 +1674,7 @@ def update_song_slide_config(
         ).fetchone()
         cfg = {
             **DEFAULT_SONG_SLIDE_CONFIG,
-            **(json.loads(existing["song_slide_config"]) if existing and existing["song_slide_config"] else {}),
+            **(parse_json_col(existing["song_slide_config"], {}) if existing and existing["song_slide_config"] else {}),
         }
         cfg.update(payload.model_dump(exclude_unset=True))
         conn.execute(
@@ -1434,7 +1699,7 @@ def delete_song_slide_audio(
         ).fetchone()
         cfg = {
             **DEFAULT_SONG_SLIDE_CONFIG,
-            **(json.loads(existing["song_slide_config"]) if existing and existing["song_slide_config"] else {}),
+            **(parse_json_col(existing["song_slide_config"], {}) if existing and existing["song_slide_config"] else {}),
         }
         old_path = cfg.get("file_path") or ""
         cfg["file_path"] = ""

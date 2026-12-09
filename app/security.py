@@ -57,16 +57,22 @@ def verify_studio_session(token: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def get_optional_studio_user(request: Request) -> Optional[Dict[str, Any]]:
+def get_optional_studio_user(request: Request, conn: Any = None) -> Optional[Dict[str, Any]]:
     token = request.cookies.get(STUDIO_COOKIE_NAME)
     payload = verify_studio_session(token)
     if not payload:
         return None
-    with db_session() as conn:
+    if conn is not None:
         row = conn.execute(
             "SELECT id, email, display_name, role, created_at FROM users WHERE id = ?",
             (payload["user_id"],),
         ).fetchone()
+    else:
+        with db_session() as db_conn:
+            row = db_conn.execute(
+                "SELECT id, email, display_name, role, created_at FROM users WHERE id = ?",
+                (payload["user_id"],),
+            ).fetchone()
     if not row:
         return None
     return dict(row)

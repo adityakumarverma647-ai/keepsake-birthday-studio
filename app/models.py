@@ -26,7 +26,9 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    token: str = Field(..., min_length=10, max_length=500)
+    token: str = Field(default="", max_length=500)
+    access_token: str = Field(default="", max_length=4096)
+    token_hash: str = Field(default="", max_length=500)
     new_password: str = Field(..., min_length=6, max_length=128)
     confirm_password: str = Field(..., min_length=6, max_length=128)
 
@@ -87,8 +89,9 @@ class CakeItem(BaseModel):
 
 
 class CakesPatch(BaseModel):
-    allow_recipient_choice: bool = True
+    allow_recipient_choice: Optional[bool] = None
     selected_cake_key: Optional[str] = None
+    selected_cake_keys: Optional[List[str]] = None
     cakes: Optional[List[CakeItem]] = None
 
 

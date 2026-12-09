@@ -1,5 +1,12 @@
-import { apiRequest, esc, renderSparkleLayer, showToast } from "./api.js";
-import { renderCakeVisual } from "./cake-svg.js";
+import {
+  apiRequest,
+  esc,
+  getCachedCatalog,
+  renderSparkleLayer,
+  showToast,
+  withButtonLock,
+} from "./api.js";
+import { computeNextCakeSelection, renderCakeVisual } from "./cake-svg.js";
 
 const STEP_META = [
   { num: 1, icon: "🌟", label: "The Star" },
@@ -12,16 +19,22 @@ const STEP_META = [
 
 const BALLOON_COLORS = ["#EC2380", "#F59E0B", "#8B5CF6", "#38BDF8", "#10B981", "#F43F5E"];
 
-export async function renderWizard(container, projectId, navigate) {
+export async function renderWizard(container, projectId, navigate, opts = {}) {
+  const isCurrent = opts.isCurrent || (() => true);
   let step = 1;
   let [{ project }, catalog] = await Promise.all([
-    apiRequest(`/api/projects/${projectId}`),
-    apiRequest("/api/studio/catalog"),
+    opts.prefetchedProject && opts.prefetchedProject.id === projectId
+      ? Promise.resolve({ project: opts.prefetchedProject })
+      : apiRequest(`/api/projects/${projectId}`),
+    getCachedCatalog(),
   ]);
+  if (!isCurrent()) return;
 
   let ideaLang = "english";
   let letterPreviewOpen = false;
   let saveTimer = null;
+  let saveSeq = 0;
+  let pendingSaveFn = null;
 
   function setSaveStatus(text) {
     const el = document.getElementById("wizard-save-status");
@@ -29,17 +42,35 @@ export async function renderWizard(container, projectId, navigate) {
   }
 
   function scheduleAutosave(fn) {
-    setSaveStatus("Saving...");
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
+    const mySeq = ++saveSeq;
+    pendingSaveFn = async () => {
       try {
-        await fn();
+        const res = await fn();
+        if (res?.project && mySeq === saveSeq) {
+          project = res.project;
+        }
         setSaveStatus("Autosaved ✓");
       } catch (err) {
         setSaveStatus("Save failed");
         showToast(err.message, "error");
       }
+    };
+    setSaveStatus("Saving...");
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const work = pendingSaveFn;
+      pendingSaveFn = null;
+      if (work) await work();
     }, 380);
+  }
+
+  async function flushPendingSave() {
+    clearTimeout(saveTimer);
+    if (pendingSaveFn) {
+      const work = pendingSaveFn;
+      pendingSaveFn = null;
+      await work();
+    }
   }
 
   function renderFrame() {
@@ -70,7 +101,8 @@ export async function renderWizard(container, projectId, navigate) {
       </div>
     `;
 
-    document.getElementById("wiz-back-btn").addEventListener("click", () => {
+    document.getElementById("wiz-back-btn").addEventListener("click", async () => {
+      await flushPendingSave();
       if (step > 1) {
         step -= 1;
         renderFrame();
@@ -79,12 +111,16 @@ export async function renderWizard(container, projectId, navigate) {
       }
     });
 
-    document.getElementById("wiz-to-editor").addEventListener("click", () => {
-      navigate(`/studio/project/${project.id}`);
+    document.getElementById("wiz-to-editor").addEventListener("click", async (e) => {
+      await withButtonLock(e.currentTarget, "Opening...", async () => {
+        await flushPendingSave();
+        navigate(`/studio/project/${project.id}`, { project });
+      });
     });
 
     document.querySelectorAll("[data-jump]").forEach((el) => {
-      el.addEventListener("click", () => {
+      el.addEventListener("click", async () => {
+        await flushPendingSave();
         step = Number(el.dataset.jump);
         renderFrame();
       });
@@ -259,39 +295,57 @@ export async function renderWizard(container, projectId, navigate) {
         showToast("Please fill in both their name and your name.", "error");
         return;
       }
-      const res = await apiRequest(`/api/projects/${project.id}`, { method: "PATCH", body: payload });
-      project = res.project;
-      step = 3;
-      renderFrame();
+      const submitBtn = form.querySelector('button[type="submit"]');
+      await withButtonLock(submitBtn, "Saving...", async () => {
+        clearTimeout(saveTimer);
+        pendingSaveFn = null;
+        const mySeq = ++saveSeq;
+        try {
+          const res = await apiRequest(`/api/projects/${project.id}`, { method: "PATCH", body: payload });
+          if (mySeq === saveSeq) project = res.project;
+          step = 3;
+          renderFrame();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
     });
   }
 
-  // ---------------- STEP 3 — THE CAKE ----------------
+  // ---------------- STEP 3 — THE CAKE (MAX 2 PER PROJECT) ----------------
   function renderStep3(card) {
     const cakes = project.cakes_config?.cakes || [];
-    const allowChoice = project.cakes_config?.allow_recipient_choice !== false;
+    const selectedCakes = cakes.filter((c) => c.is_selected);
 
     card.innerHTML = `
       <div style="text-align:center;margin-bottom:18px;">
-        <h2 class="serif-heading" style="font-size:1.85rem;">Choose their cake 🎂</h2>
-        <p class="muted-text" style="margin:6px 0 0;">They will light it, wish on it, and cut it.</p>
+        <h2 class="serif-heading" style="font-size:1.85rem;">Choose 1 or 2 cakes 🎂</h2>
+        <p class="muted-text" style="margin:6px 0 0;">Only the cake(s) you pick here will appear on their birthday page.</p>
       </div>
 
-      <label style="display:flex;align-items:center;gap:10px;background:#FFF7FA;padding:12px 14px;border-radius:16px;margin-bottom:16px;cursor:pointer;">
-        <input type="checkbox" id="allow-cake-choice" ${allowChoice ? "checked" : ""} />
-        <span style="font-size:0.9rem;font-weight:600;">Let recipient choose their own cake during the experience</span>
-      </label>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:#FFF7FA;padding:12px 14px;border-radius:16px;margin-bottom:16px;flex-wrap:wrap;">
+        <span class="ribbon-pill" style="font-size:0.82rem;">${selectedCakes.length} / 2 Selected</span>
+        <span class="muted-text" style="font-size:0.85rem;">
+          ${
+            selectedCakes.length === 2
+              ? `Recipient chooses between ${esc(selectedCakes[0].name)} &amp; ${esc(selectedCakes[1].name)}`
+              : `Auto-builds ${esc(selectedCakes[0]?.name || "selected cake")} directly (pick 1 more to offer 2 choices)`
+          }
+        </span>
+      </div>
 
       <div class="cake-grid" id="wiz-cake-grid">
         ${cakes
-          .map(
-            (c) => `
-              <button type="button" class="cake-select-card ${c.is_selected ? "selected" : ""}" data-cake="${esc(c.cake_key)}">
+          .map((c) => {
+            const selIdx = selectedCakes.findIndex((s) => s.cake_key === c.cake_key);
+            return `
+              <button type="button" class="cake-select-card ${c.is_selected ? "selected" : ""}" data-cake="${esc(c.cake_key)}" style="position:relative;">
+                ${selIdx >= 0 ? `<span class="ribbon-pill" style="position:absolute;top:10px;right:10px;font-size:0.72rem;padding:3px 9px;">✓ #${selIdx + 1}</span>` : ""}
                 ${renderCakeVisual(c, { size: 118, showCandles: true, candlesLit: true })}
                 <strong style="font-size:0.96rem;color:var(--heading);">${esc(c.name)}</strong>
                 <span class="muted-text" style="font-size:0.78rem;line-height:1.35;">${esc(c.description)}</span>
-              </button>`
-          )
+              </button>`;
+          })
           .join("")}
       </div>
 
@@ -309,23 +363,18 @@ export async function renderWizard(container, projectId, navigate) {
       <button class="btn btn-primary btn-block" style="margin-top:18px;" id="step3-next">Continue →</button>
     `;
 
-    card.querySelector("#allow-cake-choice").addEventListener("change", async (e) => {
-      const checked = e.target.checked;
-      const res = await apiRequest(`/api/projects/${project.id}/cakes`, {
-        method: "PUT",
-        body: { allow_recipient_choice: checked },
-      });
-      project = res.project;
-      showToast(checked ? "Recipient can pick their cake!" : "Pre-selected cake locked.", "success");
-    });
-
     card.querySelectorAll("[data-cake]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const next = computeNextCakeSelection(cakes, btn.dataset.cake);
+        if (next.error) {
+          showToast(next.error, "error");
+          return;
+        }
         const res = await apiRequest(`/api/projects/${project.id}/cakes`, {
           method: "PUT",
           body: {
-            allow_recipient_choice: card.querySelector("#allow-cake-choice").checked,
-            selected_cake_key: btn.dataset.cake,
+            allow_recipient_choice: next.keys.length > 1,
+            selected_cake_keys: next.keys,
           },
         });
         project = res.project;
@@ -346,7 +395,7 @@ export async function renderWizard(container, projectId, navigate) {
           body: fd,
         });
         project = res.project;
-        showToast("Custom cake uploaded!", "success");
+        showToast("Custom cake uploaded and selected!", "success");
         renderStep3(card);
       } catch (err) {
         showToast(err.message, "error");
@@ -486,10 +535,14 @@ export async function renderWizard(container, projectId, navigate) {
       });
     });
 
-    card.querySelector("#step4-next").addEventListener("click", async () => {
-      await syncBalloons(true);
-      step = 5;
-      renderFrame();
+    card.querySelector("#step4-next").addEventListener("click", async (e) => {
+      await withButtonLock(e.currentTarget, "Saving wishes...", async () => {
+        clearTimeout(saveTimer);
+        pendingSaveFn = null;
+        await syncBalloons(true);
+        step = 5;
+        renderFrame();
+      });
     });
   }
 
@@ -538,19 +591,30 @@ export async function renderWizard(container, projectId, navigate) {
 
     const dz = card.querySelector("#wiz-dropzone");
     const inp = card.querySelector("#wiz-photo-input");
+    let uploadingPhotos = false;
 
     async function handleFiles(fileList) {
-      if (!fileList?.length) return;
+      if (!fileList?.length || uploadingPhotos) return;
+      uploadingPhotos = true;
+      inp.disabled = true;
+      const origDzHtml = dz.innerHTML;
+      dz.style.opacity = "0.72";
+      dz.innerHTML = `<div style="font-size:1.7rem;margin-bottom:6px;">⏳</div><div style="font-weight:700;">Uploading ${fileList.length} photo(s)...</div><div class="muted-text" style="font-size:0.82rem;margin-top:4px;">Generating thumbnails and saving to cloud storage</div>`;
       const fd = new FormData();
       Array.from(fileList).forEach((f) => fd.append("files", f));
       setSaveStatus("Uploading...");
       try {
-        await apiRequest(`/api/projects/${project.id}/photos`, { method: "POST", body: fd });
-        const refreshed = await apiRequest(`/api/projects/${project.id}`);
-        project = refreshed.project;
+        const upRes = await apiRequest(`/api/projects/${project.id}/photos`, { method: "POST", body: fd });
+        project.photos = [...(project.photos || []), ...(upRes.photos || [])];
+        setSaveStatus("Autosaved ✓");
         showToast(`${fileList.length} photo(s) uploaded!`, "success");
         renderStep5(card);
       } catch (err) {
+        uploadingPhotos = false;
+        inp.disabled = false;
+        dz.style.opacity = "";
+        dz.innerHTML = origDzHtml;
+        setSaveStatus("Upload failed");
         showToast(err.message, "error");
       }
     }
@@ -764,11 +828,17 @@ export async function renderWizard(container, projectId, navigate) {
       });
     });
 
-    card.querySelector("#bring-to-life-btn").addEventListener("click", async () => {
-      project.letter = readLetter();
-      await apiRequest(`/api/projects/${project.id}/letter`, { method: "PUT", body: project.letter });
-      showToast("Draft saved! Opening Advanced Editor ✨", "success");
-      navigate(`/studio/project/${project.id}`);
+    card.querySelector("#bring-to-life-btn").addEventListener("click", async (e) => {
+      await withButtonLock(e.currentTarget, "Opening Editor...", async () => {
+        clearTimeout(saveTimer);
+        pendingSaveFn = null;
+        project.letter = readLetter();
+        const mySeq = ++saveSeq;
+        const res = await apiRequest(`/api/projects/${project.id}/letter`, { method: "PUT", body: project.letter });
+        if (res?.project && mySeq === saveSeq) project = res.project;
+        showToast("Draft saved! Opening Advanced Editor ✨", "success");
+        navigate(`/studio/project/${project.id}`, { project });
+      });
     });
   }
 

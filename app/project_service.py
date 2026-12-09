@@ -1,10 +1,10 @@
 import json
 import re
-import sqlite3
 import uuid
 from typing import Any, Dict, List, Optional
 
-from app.database import utcnow_iso
+from app import config as app_config
+from app.database import parse_json_col, utcnow_iso
 from app.defaults import (
     DEFAULT_ANIMATION_CONFIG,
     DEFAULT_FINAL_CONFIG,
@@ -22,7 +22,7 @@ def slugify(text: str) -> str:
 
 
 def generate_unique_slug(
-    conn: sqlite3.Connection,
+    conn: Any,
     candidate: str,
     exclude_project_id: Optional[str] = None,
 ) -> str:
@@ -40,16 +40,16 @@ def generate_unique_slug(
         counter += 1
 
 
-def _parse_json(raw: Optional[str], fallback: Any) -> Any:
-    if not raw:
-        return fallback
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return fallback
+def _parse_json(raw: Any, fallback: Any) -> Any:
+    return parse_json_col(raw, fallback)
 
 
-def assemble_project(conn: sqlite3.Connection, project_id: str) -> Optional[Dict[str, Any]]:
+def assemble_project(
+    conn: Any,
+    project_id: str,
+    *,
+    audio_usage_override: Optional[Dict[str, int]] = None,
+) -> Optional[Dict[str, Any]]:
     proj = conn.execute(
         """
         SELECT id, owner_id, slug, status, recipient_name, recipient_nickname,
@@ -68,19 +68,19 @@ def assemble_project(conn: sqlite3.Connection, project_id: str) -> Optional[Dict
         (project_id,),
     ).fetchone()
     wishes_rows = conn.execute(
-        "SELECT id, heading, subtitle, body, image_url, sort_order FROM birthday_wishes WHERE project_id = ? ORDER BY sort_order, rowid",
+        "SELECT id, heading, subtitle, body, image_url, sort_order FROM birthday_wishes WHERE project_id = ? ORDER BY sort_order, id",
         (project_id,),
     ).fetchall()
     cake_rows = conn.execute(
         """
         SELECT id, cake_key, name, description, style_preset, custom_image_url,
                is_selected, allow_recipient_choice, sort_order
-        FROM cake_options WHERE project_id = ? ORDER BY sort_order, rowid
+        FROM cake_options WHERE project_id = ? ORDER BY sort_order, id
         """,
         (project_id,),
     ).fetchall()
     balloon_rows = conn.execute(
-        "SELECT id, color, emoji, message, sort_order FROM balloon_messages WHERE project_id = ? ORDER BY sort_order, rowid",
+        "SELECT id, color, emoji, message, sort_order FROM balloon_messages WHERE project_id = ? ORDER BY sort_order, id",
         (project_id,),
     ).fetchall()
     surprise_row = conn.execute(
@@ -254,7 +254,23 @@ def assemble_project(conn: sqlite3.Connection, project_id: str) -> Optional[Dict
             }
             for r in sfx_rows
         ],
-        "audio_usage": get_project_audio_usage(project_id),
+        "audio_usage": (
+            audio_usage_override
+            if audio_usage_override is not None
+            else (
+                {
+                    "used_bytes": 0,
+                    "max_track_bytes": app_config.MAX_AUDIO_BYTES,
+                    "max_sfx_bytes": 5 * 1024 * 1024,
+                }
+                if (
+                    not music_rows
+                    and not sfx_rows
+                    and not (settings.get("song_slide_config", {}).get("public_url") or "")
+                )
+                else get_project_audio_usage(project_id)
+            )
+        ),
         "publications": [dict(r) for r in pub_rows],
     }
 
@@ -266,6 +282,14 @@ def build_public_experience_payload(project: Dict[str, Any]) -> Dict[str, Any]:
         or project.get("recipient_name")
         or "Friend"
     )
+    all_cakes = project.get("cakes_config", {}).get("cakes", [])
+    selected_cakes = [c for c in all_cakes if c.get("is_selected")][:2]
+    if not selected_cakes and all_cakes:
+        selected_cakes = [all_cakes[0]]
+    public_cakes_config = {
+        "allow_recipient_choice": len(selected_cakes) > 1,
+        "cakes": selected_cakes,
+    }
     return {
         "id": project["id"],
         "slug": project["slug"],
@@ -280,7 +304,7 @@ def build_public_experience_payload(project: Dict[str, Any]) -> Dict[str, Any]:
         "age": project["age"],
         "settings": project["settings"],
         "wishes": project["wishes"],
-        "cakes_config": project["cakes_config"],
+        "cakes_config": public_cakes_config,
         "balloons": project["balloons"],
         "surprise": project["surprise"],
         "photos": project["photos"],
@@ -300,20 +324,30 @@ def validate_for_publish(project: Dict[str, Any]) -> List[str]:
     if project.get("password_mode") != "none" and not project.get("has_password"):
         errors.append("Set an access PIN/password or switch Secret Entry mode to 'No password'.")
     cakes = project.get("cakes_config", {}).get("cakes", [])
-    if not cakes:
-        errors.append("At least one cake option must be configured.")
+    selected_cakes = [c for c in cakes if c.get("is_selected")]
+    if not cakes or not selected_cakes:
+        errors.append("Select 1 or 2 cakes for this birthday project before publishing.")
+    elif len(selected_cakes) > 2:
+        errors.append("Select at most 2 cakes per birthday project.")
     return errors
 
 
 def duplicate_project_record(
-    conn: sqlite3.Connection,
+    conn: Any,
     src_project_id: str,
     owner_id: str,
 ) -> Dict[str, Any]:
-    src = conn.execute(
-        "SELECT * FROM birthday_projects WHERE id = ? AND owner_id = ?",
-        (src_project_id, owner_id),
-    ).fetchone()
+    actor = conn.execute("SELECT role FROM users WHERE id = ?", (owner_id,)).fetchone()
+    if actor and actor["role"] == "admin":
+        src = conn.execute(
+            "SELECT * FROM birthday_projects WHERE id = ?",
+            (src_project_id,),
+        ).fetchone()
+    else:
+        src = conn.execute(
+            "SELECT * FROM birthday_projects WHERE id = ? AND owner_id = ?",
+            (src_project_id, owner_id),
+        ).fetchone()
     if not src:
         raise ValueError("Source project not found")
 
@@ -380,10 +414,10 @@ def duplicate_project_record(
             """,
             (
                 new_id,
-                s_row["theme_config"],
-                s_row["animation_config"],
-                s_row["section_order"],
-                s_row["intro_config"],
+                s_row["theme_config"] if isinstance(s_row["theme_config"], str) else json.dumps(s_row["theme_config"]),
+                s_row["animation_config"] if isinstance(s_row["animation_config"], str) else json.dumps(s_row["animation_config"]),
+                s_row["section_order"] if isinstance(s_row["section_order"], str) else json.dumps(s_row["section_order"]),
+                s_row["intro_config"] if isinstance(s_row["intro_config"], str) else json.dumps(s_row["intro_config"]),
                 json.dumps(final_cfg),
                 json.dumps(song_cfg),
                 s_row["music_enabled"],
@@ -459,7 +493,7 @@ def duplicate_project_record(
                 sup["reveal_heading"],
                 sup["reveal_message"],
                 rewrite_media_url(sup["reveal_image_url"], src_project_id, new_id),
-                sup["slot_symbols"],
+                sup["slot_symbols"] if isinstance(sup["slot_symbols"], str) else json.dumps(sup["slot_symbols"]),
             ),
         )
 

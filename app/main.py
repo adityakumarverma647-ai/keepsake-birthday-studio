@@ -8,10 +8,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import ALLOWED_ORIGINS, STUDIO_ADMIN_EMAIL, STUDIO_ADMIN_PASSWORD
-from app.database import db_session, init_db, utcnow_iso
+from app.database import close_db_pool, db_session, init_db, utcnow_iso
 from app.routes_public import router as public_router
 from app.routes_studio import router as studio_router
 from app.security import hash_secret
+from app.supabase_auth import (
+    is_supabase_auth_enabled,
+    supabase_admin_create_user,
+    supabase_admin_find_user_by_email,
+)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -19,16 +24,33 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 def _seed_env_admin_if_configured() -> None:
     if not (STUDIO_ADMIN_EMAIL and STUDIO_ADMIN_PASSWORD):
         return
+    email = STUDIO_ADMIN_EMAIL.strip().lower()
     with db_session() as conn:
         cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         if cnt == 0:
+            user_id = str(uuid.uuid4())
+            pw_hash = hash_secret(STUDIO_ADMIN_PASSWORD)
+            if is_supabase_auth_enabled():
+                existing_sb = supabase_admin_find_user_by_email(email)
+                if existing_sb and existing_sb.get("id"):
+                    user_id = existing_sb["id"]
+                else:
+                    created = supabase_admin_create_user(
+                        email=email,
+                        password=STUDIO_ADMIN_PASSWORD,
+                        display_name="Creator",
+                        user_id=user_id,
+                        email_confirm=True,
+                    )
+                    user_id = created.get("id") or user_id
+                pw_hash = ""
             conn.execute(
                 "INSERT INTO users (id, email, display_name, password_hash, role, created_at) VALUES (?, ?, ?, ?, 'admin', ?)",
                 (
-                    str(uuid.uuid4()),
-                    STUDIO_ADMIN_EMAIL.lower(),
+                    user_id,
+                    email,
                     "Creator",
-                    hash_secret(STUDIO_ADMIN_PASSWORD),
+                    pw_hash,
                     utcnow_iso(),
                 ),
             )
@@ -38,7 +60,10 @@ def _seed_env_admin_if_configured() -> None:
 async def lifespan(_app: FastAPI):
     init_db()
     _seed_env_admin_if_configured()
-    yield
+    try:
+        yield
+    finally:
+        close_db_pool()
 
 
 app = FastAPI(

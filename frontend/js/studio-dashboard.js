@@ -1,14 +1,27 @@
-import { apiRequest, esc, formatDateShort, renderSparkleLayer, showToast } from "./api.js";
+import {
+  apiRequest,
+  esc,
+  formatDateShort,
+  invalidateStudioCache,
+  makeClientKey,
+  renderSparkleLayer,
+  setButtonBusy,
+  showToast,
+  withButtonLock,
+} from "./api.js";
 
 export function renderAuthView(container, authState, onSuccess, initialOpts = {}) {
   const isSetup = Boolean(authState.needs_setup);
   let mode = isSetup ? "setup" : initialOpts.mode || "signin";
   let resetToken = initialOpts.token || "";
+  let resetTokenHash = initialOpts.tokenHash || "";
+  let resetAccessToken = initialOpts.accessToken || "";
   let forgotSentEmail = "";
+  let signupConfirmMsg = "";
   let resetCheck = { loading: mode === "reset", valid: false, emailHint: "", detail: "" };
 
   async function verifyResetLink() {
-    if (!resetToken) {
+    if (!resetToken && !resetAccessToken && !resetTokenHash) {
       resetCheck = {
         loading: false,
         valid: false,
@@ -19,7 +32,11 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
       return;
     }
     try {
-      const res = await apiRequest(`/api/auth/reset-password/verify?token=${encodeURIComponent(resetToken)}`);
+      const q = new URLSearchParams();
+      if (resetAccessToken) q.set("access_token", resetAccessToken);
+      else if (resetTokenHash) q.set("token_hash", resetTokenHash);
+      else q.set("token", resetToken);
+      const res = await apiRequest(`/api/auth/reset-password/verify?${q.toString()}`);
       resetCheck = {
         loading: false,
         valid: Boolean(res.valid),
@@ -182,6 +199,14 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
       </div>
 
       ${
+        signupConfirmMsg
+          ? `<div style="background:#ECFDF5;border:1px solid #A7F3D0;color:#065F46;border-radius:14px;padding:12px 14px;font-size:0.86rem;line-height:1.45;margin-bottom:14px;">
+               ${esc(signupConfirmMsg)}
+             </div>`
+          : ""
+      }
+
+      ${
         isSignup
           ? `<form id="studio-signup-form">
                <div class="field-group">
@@ -313,7 +338,7 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
       const btn = document.getElementById("auth-signup-btn");
       btn.disabled = true;
       try {
-        await apiRequest("/api/auth/signup", {
+        const res = await apiRequest("/api/auth/signup", {
           method: "POST",
           body: {
             display_name: fd.get("display_name"),
@@ -322,6 +347,13 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
             confirm_password: fd.get("confirm_password"),
           },
         });
+        if (res.requires_confirmation) {
+          signupConfirmMsg = res.message || "Check your email to confirm your account, then sign in.";
+          mode = "signin";
+          showToast(signupConfirmMsg, "info");
+          draw();
+          return;
+        }
         showToast("Manager account created! Welcome to Keepsake Studio.", "success");
         onSuccess();
       } catch (err) {
@@ -368,6 +400,8 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
           method: "POST",
           body: {
             token: resetToken,
+            access_token: resetAccessToken,
+            token_hash: resetTokenHash,
             new_password: newPassword,
             confirm_password: confirmPassword,
           },
@@ -387,10 +421,13 @@ export function renderAuthView(container, authState, onSuccess, initialOpts = {}
   }
 }
 
-export async function renderStudioDashboard(container, user, navigate) {
+export async function renderStudioDashboard(container, user, navigate, opts = {}) {
+  const isCurrent = opts.isCurrent || (() => true);
   let activeFilter = "all";
   let searchQuery = "";
   let projects = [];
+  let createInFlight = false;
+  let pendingCreateKey = null;
 
   container.innerHTML = `
     ${renderSparkleLayer(true)}
@@ -440,12 +477,18 @@ export async function renderStudioDashboard(container, user, navigate) {
         </div>
       </div>
 
-      <div id="projects-grid" class="projects-grid"></div>
+      <div id="projects-grid" class="projects-grid">
+        <div class="surface-card" style="grid-column:1 / -1;padding:36px 24px;text-align:center;">
+          <div style="font-size:2rem;margin-bottom:8px;animation:pulseOpacity 1.2s ease-in-out infinite;">✨</div>
+          <div class="muted-text">Loading your birthday websites...</div>
+        </div>
+      </div>
     </div>
   `;
 
   async function loadProjects() {
     const res = await apiRequest("/api/projects");
+    if (!isCurrent()) return;
     projects = res.projects || [];
     renderStats();
     renderList();
@@ -498,7 +541,7 @@ export async function renderStudioDashboard(container, user, navigate) {
           <button class="btn btn-primary" id="empty-create-btn">+ Create New Birthday Website</button>
         </div>
       `;
-      document.getElementById("empty-create-btn")?.addEventListener("click", startNewProject);
+      document.getElementById("empty-create-btn")?.addEventListener("click", (e) => startNewProject(e.currentTarget));
       return;
     }
 
@@ -558,26 +601,46 @@ export async function renderStudioDashboard(container, user, navigate) {
       .join("");
   }
 
-  async function startNewProject() {
+  async function startNewProject(triggerBtn = null) {
+    if (createInFlight) return;
+    createInFlight = true;
+    pendingCreateKey = pendingCreateKey || makeClientKey();
+    const topBtn = document.getElementById("btn-create-new");
+    const emptyBtn = document.getElementById("empty-create-btn");
+    const activeBtn = triggerBtn || topBtn;
+    setButtonBusy(topBtn, true, "Creating Studio...");
+    if (emptyBtn && emptyBtn !== topBtn) setButtonBusy(emptyBtn, true, "Creating Studio...");
+
     try {
       const res = await apiRequest("/api/projects", {
         method: "POST",
+        headers: { "Idempotency-Key": pendingCreateKey },
         body: {
           recipient_name: "",
           relationship_category: "friends",
           relationship_label: "Best friend",
         },
       });
-      navigate(`/studio/wizard/${res.project.id}`);
+      pendingCreateKey = null;
+      if (!isCurrent()) return;
+      showToast("Studio created! Opening setup wizard...", "success");
+      navigate(`/studio/wizard/${res.project.id}`, { project: res.project });
     } catch (err) {
       showToast(err.message, "error");
+      createInFlight = false;
+      setButtonBusy(topBtn, false);
+      if (emptyBtn && emptyBtn !== topBtn) setButtonBusy(emptyBtn, false);
+      if (activeBtn && activeBtn !== topBtn && activeBtn !== emptyBtn) setButtonBusy(activeBtn, false);
     }
   }
 
-  document.getElementById("btn-create-new").addEventListener("click", startNewProject);
-  document.getElementById("btn-logout").addEventListener("click", async () => {
-    await apiRequest("/api/auth/logout", { method: "POST" });
-    window.location.href = "/studio";
+  document.getElementById("btn-create-new").addEventListener("click", (e) => startNewProject(e.currentTarget));
+  document.getElementById("btn-logout").addEventListener("click", async (e) => {
+    await withButtonLock(e.currentTarget, "Signing out...", async () => {
+      await apiRequest("/api/auth/logout", { method: "POST" });
+      invalidateStudioCache();
+      window.location.href = "/studio";
+    });
   });
 
   document.getElementById("status-tabs").addEventListener("click", (e) => {
@@ -618,20 +681,26 @@ export async function renderStudioDashboard(container, user, navigate) {
     } else if (action === "preview") {
       window.open(`/preview/${id}`, "_blank");
     } else if (action === "duplicate") {
-      btn.disabled = true;
-      try {
-        const res = await apiRequest(`/api/projects/${id}/duplicate`, { method: "POST" });
-        showToast(`Duplicated as "${res.project.recipient_name}"!`, "success");
-        await loadProjects();
-      } catch (err) {
-        showToast(err.message, "error");
-        btn.disabled = false;
-      }
+      await withButtonLock(btn, "Duplicating...", async () => {
+        try {
+          const res = await apiRequest(`/api/projects/${id}/duplicate`, { method: "POST" });
+          showToast(`Duplicated as "${res.project.recipient_name}"!`, "success");
+          await loadProjects();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
     } else if (action === "archive") {
       const nextStatus = btn.dataset.status === "archived" ? "draft" : "archived";
-      await apiRequest(`/api/projects/${id}`, { method: "PATCH", body: { status: nextStatus } });
-      showToast(nextStatus === "archived" ? "Project archived." : "Project restored to drafts.", "success");
-      await loadProjects();
+      await withButtonLock(btn, nextStatus === "archived" ? "Archiving..." : "Restoring...", async () => {
+        try {
+          await apiRequest(`/api/projects/${id}`, { method: "PATCH", body: { status: nextStatus } });
+          showToast(nextStatus === "archived" ? "Project archived." : "Project restored to drafts.", "success");
+          await loadProjects();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
     } else if (action === "delete") {
       showDeleteModal(btn.dataset.name || "this project", async () => {
         await apiRequest(`/api/projects/${id}`, { method: "DELETE" });

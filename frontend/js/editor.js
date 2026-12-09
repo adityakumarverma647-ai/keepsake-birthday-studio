@@ -1,5 +1,13 @@
-import { apiRequest, esc, formatDateShort, renderSparkleLayer, showToast } from "./api.js";
-import { renderCakeVisual } from "./cake-svg.js";
+import {
+  apiRequest,
+  esc,
+  formatDateShort,
+  getCachedCatalog,
+  renderSparkleLayer,
+  showToast,
+  withButtonLock,
+} from "./api.js";
+import { computeNextCakeSelection, renderCakeVisual } from "./cake-svg.js";
 import { adminPreviewAudio, launchConfetti, sfx } from "./effects.js";
 
 const SFX_EVENT_LABELS = [
@@ -76,13 +84,18 @@ const THEME_PRESETS = {
   },
 };
 
-export async function renderEditor(container, projectId, navigate) {
+export async function renderEditor(container, projectId, navigate, opts = {}) {
+  const isCurrent = opts.isCurrent || (() => true);
   let activeSection = "general";
   let [{ project }, catalog] = await Promise.all([
-    apiRequest(`/api/projects/${projectId}`),
-    apiRequest("/api/studio/catalog"),
+    opts.prefetchedProject && opts.prefetchedProject.id === projectId
+      ? Promise.resolve({ project: opts.prefetchedProject })
+      : apiRequest(`/api/projects/${projectId}`),
+    getCachedCatalog(),
   ]);
+  if (!isCurrent()) return;
   let saveTimer = null;
+  let saveSeq = 0;
 
   function setStatus(txt) {
     const el = document.getElementById("editor-save-state");
@@ -90,12 +103,15 @@ export async function renderEditor(container, projectId, navigate) {
   }
 
   function scheduleSave(fn) {
+    const mySeq = ++saveSeq;
     setStatus("Saving...");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       try {
         const res = await fn();
-        if (res?.project) project = res.project;
+        if (res?.project && mySeq === saveSeq) {
+          project = res.project;
+        }
         setStatus("Saved ✓");
       } catch (err) {
         setStatus("Error saving");
@@ -155,7 +171,9 @@ export async function renderEditor(container, projectId, navigate) {
 
     document.getElementById("ed-back-dash").addEventListener("click", () => navigate("/studio"));
     document.getElementById("ed-mobile-back").addEventListener("click", () => navigate("/studio"));
-    document.getElementById("ed-wizard-btn").addEventListener("click", () => navigate(`/studio/wizard/${project.id}`));
+    document.getElementById("ed-wizard-btn").addEventListener("click", () =>
+      navigate(`/studio/wizard/${project.id}`, { project })
+    );
     document.getElementById("ed-preview-btn").addEventListener("click", () => window.open(`/preview/${project.id}`, "_blank"));
     document.getElementById("ed-publish-shortcut").addEventListener("click", () => {
       activeSection = "publish";
@@ -230,12 +248,18 @@ export async function renderEditor(container, projectId, navigate) {
       </div>
     `;
 
-    panel.querySelector("#gen-save-slug").addEventListener("click", async () => {
+    panel.querySelector("#gen-save-slug").addEventListener("click", async (e) => {
       const slug = panel.querySelector("#gen-slug").value.trim();
-      const res = await apiRequest(`/api/projects/${project.id}`, { method: "PATCH", body: { slug } });
-      project = res.project;
-      showToast("URL slug updated!", "success");
-      renderShell();
+      await withButtonLock(e.currentTarget, "Saving...", async () => {
+        try {
+          const res = await apiRequest(`/api/projects/${project.id}`, { method: "PATCH", body: { slug } });
+          project = res.project;
+          showToast("URL slug updated!", "success");
+          renderShell();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
     });
     panel.querySelector("#gen-status").addEventListener("change", async (e) => {
       const res = await apiRequest(`/api/projects/${project.id}`, { method: "PATCH", body: { status: e.target.value } });
@@ -714,48 +738,60 @@ export async function renderEditor(container, projectId, navigate) {
     });
   }
 
-  // 6. Cake Configuration
+  // 6. Cake Configuration (Max 2 Cakes Per Project)
   function renderCake(panel) {
     const cakes = project.cakes_config?.cakes || [];
-    const allowChoice = project.cakes_config?.allow_recipient_choice !== false;
+    const selectedCakes = cakes.filter((c) => c.is_selected);
     const anim = project.settings?.animation_config || {};
     const cutsReq = Math.max(1, Math.min(6, Number(anim.cake_cuts_required ?? 2)));
     const asmEnabled = anim.cake_assembly_enabled !== false;
 
     panel.innerHTML = `
       <h2 class="serif-heading" style="font-size:1.6rem;">🎂 Cake Configuration &amp; Slicing</h2>
-      <p class="muted-text" style="margin:6px 0 16px;">Choose the default cake, configure interactive layer assembly &amp; vertical slice count, or upload a custom cake.</p>
-      <div style="background:#FFF7FA;padding:14px 16px;border-radius:16px;margin-bottom:16px;display:flex;flex-direction:column;gap:12px;">
-        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
-          <input type="checkbox" id="ed-allow-cake" ${allowChoice ? "checked" : ""} />
-          <span style="font-weight:600;">Allow recipient to pick their cake during the experience</span>
-        </label>
+      <p class="muted-text" style="margin:6px 0 16px;">Select <strong>1 or 2 cakes</strong> for this project, or upload a custom cake. Only your selected cake(s) appear on the live birthday page.</p>
+      <div style="background:#FFF7FA;padding:14px 16px;border-radius:16px;margin-bottom:16px;display:flex;flex-direction:column;gap:12px;border:1px solid rgba(236,35,128,0.14);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div>
+            <span class="ribbon-pill" style="font-size:0.84rem;">
+              ${selectedCakes.length} / 2 Selected for Recipient
+            </span>
+            <div class="muted-text" style="font-size:0.84rem;margin-top:6px;">
+              ${
+                selectedCakes.length === 2
+                  ? `Recipient chooses between <strong>${esc(selectedCakes[0].name)}</strong> and <strong>${esc(selectedCakes[1].name)}</strong>.`
+                  : `Recipient receives <strong>${esc(selectedCakes[0]?.name || "the selected cake")}</strong> automatically (select a 2nd cake to offer a choice).`
+              }
+            </div>
+          </div>
+        </div>
         <label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
           <input type="checkbox" id="ed-cake-asm" ${asmEnabled ? "checked" : ""} />
-          <span style="font-weight:600;">Offer Option A (Assemble My Cake) &amp; Option B (Assemble Automatically)</span>
+          <span style="font-weight:600;">Play automatic bottom-up layer assembly before decoration &amp; candles</span>
         </label>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          <label class="pink-label" for="ed-cake-cuts" style="margin:0;">Required Cake Cuts to Continue:</label>
+          <label class="pink-label" for="ed-cake-cuts" style="margin:0;">Suggested Cake Cuts:</label>
           <select class="select-field" id="ed-cake-cuts" style="width:auto;min-width:190px;padding:7px 12px;">
-            <option value="1" ${cutsReq === 1 ? "selected" : ""}>1 Cut (2 Half Slices)</option>
-            <option value="2" ${cutsReq === 2 ? "selected" : ""}>2 Cuts (3 Slices · Default)</option>
-            <option value="3" ${cutsReq === 3 ? "selected" : ""}>3 Cuts (4 Slices)</option>
-            <option value="4" ${cutsReq === 4 ? "selected" : ""}>4 Cuts (5 Slices)</option>
-            <option value="5" ${cutsReq === 5 ? "selected" : ""}>5 Cuts (6 Slices)</option>
-            <option value="6" ${cutsReq === 6 ? "selected" : ""}>6 Cuts (7 Slices)</option>
+            <option value="1" ${cutsReq === 1 ? "selected" : ""}>1 Cut</option>
+            <option value="2" ${cutsReq === 2 ? "selected" : ""}>2 Cuts (Default)</option>
+            <option value="3" ${cutsReq === 3 ? "selected" : ""}>3 Cuts</option>
+            <option value="4" ${cutsReq === 4 ? "selected" : ""}>4 Cuts</option>
+            <option value="5" ${cutsReq === 5 ? "selected" : ""}>5 Cuts</option>
+            <option value="6" ${cutsReq === 6 ? "selected" : ""}>6 Cuts</option>
           </select>
         </div>
       </div>
       <div class="cake-grid">
         ${cakes
-          .map(
-            (c) => `
-              <button type="button" class="cake-select-card ${c.is_selected ? "selected" : ""}" data-edcake="${esc(c.cake_key)}">
+          .map((c) => {
+            const selIdx = selectedCakes.findIndex((s) => s.cake_key === c.cake_key);
+            return `
+              <button type="button" class="cake-select-card ${c.is_selected ? "selected" : ""}" data-edcake="${esc(c.cake_key)}" style="position:relative;">
+                ${selIdx >= 0 ? `<span class="ribbon-pill" style="position:absolute;top:10px;right:10px;font-size:0.72rem;padding:3px 9px;">✓ #${selIdx + 1}</span>` : ""}
                 ${renderCakeVisual(c, { size: 112 })}
                 <strong>${esc(c.name)}</strong>
                 <span class="muted-text" style="font-size:0.78rem;">${esc(c.description)}</span>
-              </button>`
-          )
+              </button>`;
+          })
           .join("")}
       </div>
       <div style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
@@ -766,15 +802,6 @@ export async function renderEditor(container, projectId, navigate) {
         </label>
       </div>
     `;
-
-    panel.querySelector("#ed-allow-cake").addEventListener("change", async (e) => {
-      const res = await apiRequest(`/api/projects/${project.id}/cakes`, {
-        method: "PUT",
-        body: { allow_recipient_choice: e.target.checked },
-      });
-      project = res.project;
-      showToast("Cake preference updated!", "success");
-    });
 
     const saveCakeAnim = async () => {
       const res = await apiRequest(`/api/projects/${project.id}/settings`, {
@@ -787,21 +814,27 @@ export async function renderEditor(container, projectId, navigate) {
         },
       });
       project = res.project;
-      showToast("Cake slicing settings saved!", "success");
+      showToast("Cake settings saved!", "success");
     };
     panel.querySelector("#ed-cake-asm").addEventListener("change", saveCakeAnim);
     panel.querySelector("#ed-cake-cuts").addEventListener("change", saveCakeAnim);
 
     panel.querySelectorAll("[data-edcake]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const next = computeNextCakeSelection(cakes, btn.dataset.edcake);
+        if (next.error) {
+          showToast(next.error, "error");
+          return;
+        }
         const res = await apiRequest(`/api/projects/${project.id}/cakes`, {
           method: "PUT",
           body: {
-            allow_recipient_choice: panel.querySelector("#ed-allow-cake").checked,
-            selected_cake_key: btn.dataset.edcake,
+            selected_cake_keys: next.keys,
+            allow_recipient_choice: next.keys.length > 1,
           },
         });
         project = res.project;
+        showToast(`${next.keys.length} / 2 cake${next.keys.length > 1 ? "s" : ""} saved for this project!`, "success");
         renderCake(panel);
       });
     });
@@ -812,10 +845,14 @@ export async function renderEditor(container, projectId, navigate) {
       const fd = new FormData();
       fd.append("file", file);
       fd.append("name", panel.querySelector("#ed-custom-cake-name").value.trim() || "Custom Cake");
-      const res = await apiRequest(`/api/projects/${project.id}/cakes/upload`, { method: "POST", body: fd });
-      project = res.project;
-      showToast("Custom cake added!", "success");
-      renderCake(panel);
+      try {
+        const res = await apiRequest(`/api/projects/${project.id}/cakes/upload`, { method: "POST", body: fd });
+        project = res.project;
+        showToast("Custom cake added and selected!", "success");
+        renderCake(panel);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     });
   }
 
@@ -1023,17 +1060,31 @@ export async function renderEditor(container, projectId, navigate) {
 
     const dz = panel.querySelector("#ed-photo-dz");
     const inp = panel.querySelector("#ed-photo-file");
+    let uploadingEd = false;
     const upload = async (files) => {
-      if (!files?.length) return;
+      if (!files?.length || uploadingEd) return;
+      uploadingEd = true;
+      inp.disabled = true;
+      const origDzHtml = dz.innerHTML;
+      dz.style.opacity = "0.72";
+      dz.innerHTML = `<div style="font-size:1.6rem;margin-bottom:4px;">⏳</div><strong>Uploading ${files.length} photo(s)...</strong><div class="muted-text" style="font-size:0.82rem;">Creating thumbnails &amp; saving to storage</div>`;
       const fd = new FormData();
       Array.from(files).forEach((f) => fd.append("files", f));
       setStatus("Uploading photos...");
-      await apiRequest(`/api/projects/${project.id}/photos`, { method: "POST", body: fd });
-      const r = await apiRequest(`/api/projects/${project.id}`);
-      project = r.project;
-      setStatus("Saved ✓");
-      showToast(`${files.length} photo(s) added!`, "success");
-      renderPhotos(panel);
+      try {
+        const upRes = await apiRequest(`/api/projects/${project.id}/photos`, { method: "POST", body: fd });
+        project.photos = [...(project.photos || []), ...(upRes.photos || [])];
+        setStatus("Saved ✓");
+        showToast(`${files.length} photo(s) added!`, "success");
+        renderPhotos(panel);
+      } catch (err) {
+        uploadingEd = false;
+        inp.disabled = false;
+        dz.style.opacity = "";
+        dz.innerHTML = origDzHtml;
+        setStatus("Upload failed");
+        showToast(err.message, "error");
+      }
     };
     dz.addEventListener("click", () => inp.click());
     inp.addEventListener("change", (e) => upload(e.target.files));

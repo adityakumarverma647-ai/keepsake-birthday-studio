@@ -24,7 +24,7 @@ def _load_or_create_secret_key() -> str:
     env_key = os.getenv("APP_SECRET_KEY", "").strip()
     if env_key and env_key != "change-this-to-a-long-random-secret-key-in-production":
         return env_key
-    key_file = DATA_DIR / ".secret_key"
+    key_file = DATABASE_PATH.parent / ".secret_key"
     if key_file.exists():
         return key_file.read_text(encoding="utf-8").strip()
     generated = secrets.token_urlsafe(48)
@@ -42,6 +42,47 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "").strip().lower() in {"1", "true", "yes"}
+
+# Database (Supabase PostgreSQL via DATABASE_URL, or SQLite fallback)
+DATABASE_URL = (os.getenv("DATABASE_URL", "") or os.getenv("SUPABASE_DB_URL", "")).strip()
+
+# Supabase Integration (Auth, Storage, and Project URL)
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_PUBLISHABLE_KEY = (
+    os.getenv("SUPABASE_PUBLISHABLE_KEY", "") or os.getenv("SUPABASE_ANON_KEY", "")
+).strip()
+SUPABASE_SECRET_KEY = (
+    os.getenv("SUPABASE_SECRET_KEY", "") or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+).strip()
+SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "keepsake-media").strip() or "keepsake-media"
+_sb_auth_raw = os.getenv("SUPABASE_AUTH_ENABLED", "").strip().lower()
+SUPABASE_AUTH_ENABLED = (
+    _sb_auth_raw in {"1", "true", "yes"}
+    if _sb_auth_raw
+    else bool(SUPABASE_URL and SUPABASE_SECRET_KEY and SUPABASE_PUBLISHABLE_KEY)
+)
+SUPABASE_STORAGE_ENABLED = bool(SUPABASE_URL and SUPABASE_SECRET_KEY)
+
+
+def build_supabase_secret_headers(
+    secret_key: str,
+    *,
+    content_type: str | None = None,
+    upsert: bool = False,
+) -> dict[str, str]:
+    """Build headers for server-to-server Supabase Storage and Auth Admin calls.
+
+    Modern opaque ``sb_secret_...`` keys belong strictly in ``apikey`` (never as a
+    Bearer JWS), while legacy ``eyJ...`` service_role JWTs retain both headers.
+    """
+    headers: dict[str, str] = {"apikey": secret_key}
+    if secret_key and not secret_key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {secret_key}"
+    if content_type:
+        headers["Content-Type"] = content_type
+    if upsert:
+        headers["x-upsert"] = "true"
+    return headers
 
 # Transactional Email Settings (SMTP or Resend API for Password Recovery)
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()

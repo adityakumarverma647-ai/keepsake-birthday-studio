@@ -2,10 +2,10 @@ import json
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 
 from app.config import ALLOWED_ORIGINS, COOKIE_SECURE
-from app.database import db_session
+from app.database import db_session, parse_json_col
 from app.models import UnlockRequest
 from app.project_service import assemble_project, build_public_experience_payload
 from app.security import (
@@ -18,7 +18,11 @@ from app.security import (
     password_fingerprint,
     verify_secret,
 )
-from app.storage import resolve_media_file
+from app.storage import (
+    create_signed_media_url,
+    is_supabase_storage_enabled,
+    resolve_media_file,
+)
 
 router = APIRouter(tags=["public"])
 
@@ -45,9 +49,9 @@ def get_public_gate(slug: str, request: Request):
 
     fp = password_fingerprint(row["password_hash"]) if row["password_mode"] != "none" else "none"
     unlocked = is_guest_unlocked(request, row["id"], fp)
-    theme = json.loads(settings_row["theme_config"]) if settings_row else {}
-    intro = json.loads(settings_row["intro_config"]) if settings_row else {}
-    sections = json.loads(settings_row["section_order"]) if settings_row else []
+    theme = parse_json_col(settings_row["theme_config"], {}) if settings_row else {}
+    intro = parse_json_col(settings_row["intro_config"], {}) if settings_row else {}
+    sections = parse_json_col(settings_row["section_order"], []) if settings_row else []
     secret_entry_enabled = True
     for sec in sections:
         if sec.get("key") == "secret_entry":
@@ -102,7 +106,7 @@ def get_public_experience(slug: str, request: Request):
             raise HTTPException(status_code=403, detail="Unlock required to view this birthday experience.")
 
         if row["published_snapshot"]:
-            experience = json.loads(row["published_snapshot"])
+            experience = parse_json_col(row["published_snapshot"], {})
         else:
             assembled = assemble_project(conn, row["id"])
             assert assembled is not None
@@ -131,7 +135,9 @@ def serve_project_media(project_id: str, kind: str, filename: str, request: Requ
             raise HTTPException(status_code=404, detail="Media not found.")
 
     studio_user = get_optional_studio_user(request)
-    is_owner = studio_user is not None and studio_user["id"] == row["owner_id"]
+    is_owner = studio_user is not None and (
+        studio_user.get("role") == "admin" or studio_user["id"] == row["owner_id"]
+    )
 
     if not is_owner:
         if row["status"] != "published":
@@ -139,6 +145,14 @@ def serve_project_media(project_id: str, kind: str, filename: str, request: Requ
         fp = password_fingerprint(row["password_hash"]) if row["password_mode"] != "none" else "none"
         if not is_guest_unlocked(request, row["id"], fp):
             raise HTTPException(status_code=403, detail="Unlock required to view private birthday media.")
+
+    if is_supabase_storage_enabled():
+        signed_url = create_signed_media_url(project_id, kind, filename)
+        return RedirectResponse(
+            url=signed_url,
+            status_code=307,
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     file_path = resolve_media_file(project_id, kind, filename)
     return FileResponse(path=str(file_path))

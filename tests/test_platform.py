@@ -12,8 +12,16 @@ TEST_ROOT = Path(__file__).resolve().parent / ".tmp_test_data"
 os.environ["DATABASE_PATH"] = str(TEST_ROOT / "test_birthday.db")
 os.environ["STORAGE_ROOT"] = str(TEST_ROOT / "storage")
 os.environ["APP_SECRET_KEY"] = "test-secret-key-for-pytest-only-1234567890"
-os.environ.pop("STUDIO_ADMIN_EMAIL", None)
-os.environ.pop("STUDIO_ADMIN_PASSWORD", None)
+os.environ["STUDIO_ADMIN_EMAIL"] = ""
+os.environ["STUDIO_ADMIN_PASSWORD"] = ""
+os.environ["DATABASE_URL"] = ""
+os.environ["SUPABASE_DB_URL"] = ""
+os.environ["SUPABASE_URL"] = ""
+os.environ["SUPABASE_PUBLISHABLE_KEY"] = ""
+os.environ["SUPABASE_ANON_KEY"] = ""
+os.environ["SUPABASE_SECRET_KEY"] = ""
+os.environ["SUPABASE_SERVICE_ROLE_KEY"] = ""
+os.environ["SUPABASE_AUTH_ENABLED"] = "false"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -719,8 +727,6 @@ def test_11_forgot_password_and_admin_recovery_flow(client: TestClient, monkeypa
     old_db_path = app_config.DATABASE_PATH
     try:
         monkeypatch.setattr(app_config, "DATABASE_PATH", legacy_db)
-        from app import database as app_db
-        monkeypatch.setattr(app_db, "DATABASE_PATH", legacy_db)
         init_db()
         chk = sqlite3.connect(str(legacy_db))
         role_val = chk.execute("SELECT role FROM users WHERE id = 'u1'").fetchone()[0]
@@ -728,6 +734,536 @@ def test_11_forgot_password_and_admin_recovery_flow(client: TestClient, monkeypa
         assert role_val == "admin"
     finally:
         monkeypatch.setattr(app_config, "DATABASE_PATH", old_db_path)
+
+
+def test_12_supabase_auth_storage_and_sql_compat(client: TestClient, monkeypatch):
+    import uuid
+    from fastapi import HTTPException
+    from app import config as app_config
+    from app import database as app_db
+    from app import routes_public
+    from app import routes_studio
+    from app import storage as app_storage
+    from app import supabase_auth
+
+    # 1. Verify SQL translation & JSONB parsing helpers
+    sql = "SELECT 'hello?' AS q, id FROM users WHERE email = ? AND role = ?"
+    assert app_db._translate_qmarks(sql) == "SELECT 'hello?' AS q, id FROM users WHERE email = %s AND role = %s"
+    assert app_db.parse_json_col({"a": 1}, {}) == {"a": 1}
+    assert app_db.parse_json_col('{"b":2}', {}) == {"b": 2}
+
+    # Verify schema SQL includes RLS across all 14 tables & private bucket keepsake-media
+    schema_text = (Path(__file__).resolve().parent.parent / "supabase" / "schema.sql").read_text(encoding="utf-8")
+    for tbl in (
+        "public.users",
+        "public.password_reset_tokens",
+        "public.birthday_projects",
+        "public.project_settings",
+        "public.birthday_wishes",
+        "public.cake_options",
+        "public.balloon_messages",
+        "public.surprise_content",
+        "public.gallery_photos",
+        "public.videos",
+        "public.letters",
+        "public.music_tracks",
+        "public.sfx_tracks",
+        "public.publication_records",
+    ):
+        assert f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY" in schema_text
+    assert "VALUES ('keepsake-media', 'keepsake-media', false)" in schema_text
+
+    # 2. Enable Supabase Auth + Storage flags with mocked upstream endpoints
+    monkeypatch.setattr(app_config, "SUPABASE_URL", "https://demo-project.supabase.co")
+    monkeypatch.setattr(app_config, "SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setattr(app_config, "SUPABASE_SECRET_KEY", "sb_secret_test")
+    monkeypatch.setattr(app_config, "SUPABASE_AUTH_ENABLED", True)
+    monkeypatch.setattr(app_config, "SUPABASE_STORAGE_BUCKET", "keepsake-media")
+
+    sb_users = {}
+    uploaded_objects = {}
+    recovery_sent = []
+
+    def fake_sign_up(email: str, password: str, display_name: str, redirect_to: str = ""):
+        if email in sb_users:
+            raise HTTPException(status_code=409, detail="An account with this email already exists.")
+        uid = str(uuid.uuid4())
+        sb_users[email] = {"id": uid, "email": email, "password": password, "user_metadata": {"display_name": display_name}}
+        return {"user": sb_users[email], "access_token": f"sb_tok_{uid}"}
+
+    def fake_admin_create(*, email: str, password: str, display_name: str, user_id=None, email_confirm: bool = True):
+        uid = user_id or str(uuid.uuid4())
+        sb_users[email] = {"id": uid, "email": email, "password": password, "user_metadata": {"display_name": display_name}}
+        return sb_users[email]
+
+    def fake_admin_find(email: str):
+        return sb_users.get(email.strip().lower())
+
+    def fake_sign_in(email: str, password: str):
+        u = sb_users.get(email)
+        if not u or u["password"] != password:
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        return {"user": u, "access_token": f"sb_tok_{u['id']}"}
+
+    def fake_send_recovery(email: str, redirect_to: str):
+        recovery_sent.append((email, redirect_to))
+
+    def fake_verify_hash(token_hash: str):
+        assert token_hash == "valid-sb-token-hash"
+        return "sb-recovery-access-tok"
+
+    def fake_update_pw(access_token: str, new_password: str):
+        assert access_token == "sb-recovery-access-tok"
+        sb_users["creator@example.com"]["password"] = new_password
+        return sb_users["creator@example.com"]
+
+    monkeypatch.setattr(routes_studio, "supabase_sign_up", fake_sign_up)
+    monkeypatch.setattr(routes_studio, "supabase_admin_create_user", fake_admin_create)
+    monkeypatch.setattr(routes_studio, "supabase_admin_find_user_by_email", fake_admin_find)
+    monkeypatch.setattr(routes_studio, "supabase_sign_in", fake_sign_in)
+    monkeypatch.setattr(routes_studio, "supabase_send_recovery_email", fake_send_recovery)
+    monkeypatch.setattr(routes_studio, "supabase_verify_recovery_token_hash", fake_verify_hash)
+    monkeypatch.setattr(routes_studio, "supabase_update_password_with_access_token", fake_update_pw)
+
+    monkeypatch.setattr(
+        app_storage,
+        "_upload_bytes_supabase",
+        lambda key, raw, ctype: uploaded_objects.__setitem__(key, (raw, ctype)),
+    )
+    monkeypatch.setattr(
+        app_storage,
+        "create_signed_media_url",
+        lambda pid, kind, fn, expires_in=3600: f"https://demo-project.supabase.co/storage/v1/object/sign/keepsake-media/birthday-projects/{pid}/{kind}/{fn}?token=signed",
+    )
+    monkeypatch.setattr(
+        routes_public,
+        "create_signed_media_url",
+        lambda pid, kind, fn, expires_in=3600: f"https://demo-project.supabase.co/storage/v1/object/sign/keepsake-media/birthday-projects/{pid}/{kind}/{fn}?token=signed",
+    )
+
+    # 3. Existing migrated Admin (creator@example.com with password from test_11) logs in seamlessly
+    #    even though they are not in sb_users yet — legacy bridge provisions auth.users with same UUID!
+    sb_client = TestClient(app)
+    login_res = sb_client.post(
+        "/api/auth/login",
+        json={"email": "creator@example.com", "password": "newAdminPass!2026"},
+    )
+    assert login_res.status_code == 200
+    assert login_res.json()["user"]["role"] == "admin"
+    assert "creator@example.com" in sb_users
+
+    # Manager signup via Supabase Auth assigns manager role cleanly
+    mgr = TestClient(app)
+    s_res = mgr.post(
+        "/api/auth/signup",
+        json={
+            "display_name": "Supabase Manager",
+            "email": "sbmgr@example.com",
+            "password": "mgrPassword123",
+            "confirm_password": "mgrPassword123",
+        },
+    )
+    assert s_res.status_code == 201
+    assert s_res.json()["user"]["role"] == "manager"
+    assert mgr.get("/api/auth/status").json()["supabase_auth_enabled"] is True
+
+    # 4. Supabase Password Recovery + Reset flow preserves Admin role & projects
+    anon = TestClient(app)
+    fp = anon.post("/api/auth/forgot-password", json={"email": "creator@example.com"})
+    assert fp.status_code == 200
+    assert recovery_sent[0][0] == "creator@example.com"
+    assert recovery_sent[0][1].endswith("/studio/reset-password")
+
+    rst = anon.post(
+        "/api/auth/reset-password",
+        json={
+            "token_hash": "valid-sb-token-hash",
+            "new_password": "recoveredSbPass!2026",
+            "confirm_password": "recoveredSbPass!2026",
+        },
+    )
+    assert rst.status_code == 200
+    assert rst.json()["user"]["role"] == "admin"
+    assert any(p["slug"] == "friend-aanya" for p in anon.get("/api/projects").json()["projects"])
+
+    # 5. Supabase Storage photo upload & 307 Signed URL protection on /media/...
+    aanya_id = next(p["id"] for p in anon.get("/api/projects").json()["projects"] if p["slug"] == "friend-aanya")
+    up = anon.post(
+        f"/api/projects/{aanya_id}/photos",
+        files=[("files", ("sb_cloud.png", _make_png_bytes(140, 100), "image/png"))],
+    )
+    assert up.status_code == 200
+    photo_url = up.json()["photos"][0]["public_url"]
+    assert any(k.startswith(f"birthday-projects/{aanya_id}/photos/") for k in uploaded_objects)
+    assert any(k.startswith(f"birthday-projects/{aanya_id}/thumbs/") for k in uploaded_objects)
+
+    # Unauthenticated request blocked; unlocked guest redirected cleanly to signed URL
+    unauth = TestClient(app)
+    assert unauth.get(photo_url, follow_redirects=False).status_code == 403
+    assert unauth.post("/api/public/projects/friend-aanya/unlock", json={"code": "2809"}).status_code == 200
+    redir = unauth.get(photo_url, follow_redirects=False)
+    assert redir.status_code == 307
+    assert "token=signed" in redir.headers["location"]
+
+
+def test_13_admin_vs_manager_duplication_isolation(client: TestClient):
+    from app.database import db_session
+    from app.project_service import duplicate_project_record
+
+    # Sign in as existing Manager created in test_10
+    mgr_client = TestClient(app)
+    mgr_login = mgr_client.post(
+        "/api/auth/login",
+        json={"email": "manager@example.com", "password": "managerpass123"},
+    )
+    assert mgr_login.status_code == 200
+    mgr_id = mgr_login.json()["user"]["id"]
+
+    # Manager's project ('manager-sam' from test_10) & Admin's project ('friend-aanya')
+    mgr_projs = mgr_client.get("/api/projects").json()["projects"]
+    sam_id = next(p["id"] for p in mgr_projs if p["slug"] == "manager-sam")
+    admin_projs = client.get("/api/projects").json()["projects"]
+    aanya_id = next(p["id"] for p in admin_projs if p["slug"] == "friend-aanya")
+
+    # 1. Manager CANNOT duplicate Admin's project (HTTP 404 + service ValueError)
+    assert mgr_client.post(f"/api/projects/{aanya_id}/duplicate").status_code == 404
+    with db_session() as conn:
+        with pytest.raises(ValueError, match="Source project not found"):
+            duplicate_project_record(conn, aanya_id, mgr_id)
+
+    # 2. Manager CAN duplicate their own project
+    own_dup = mgr_client.post(f"/api/projects/{sam_id}/duplicate")
+    assert own_dup.status_code == 201
+    assert own_dup.json()["project"]["slug"].startswith("manager-sam-copy")
+
+    # 3. Admin CAN duplicate Manager's project without altering Manager's original ownership
+    admin_dup = client.post(f"/api/projects/{sam_id}/duplicate")
+    assert admin_dup.status_code == 201
+    assert admin_dup.json()["project"]["slug"].startswith("manager-sam-copy")
+    assert admin_dup.json()["project"]["recipient_name"] == "Sam (Copy)"
+
+    # Manager still sees only their own 2 projects (does not see Admin's duplicate)
+    mgr_slugs = {p["slug"] for p in mgr_client.get("/api/projects").json()["projects"]}
+    assert admin_dup.json()["project"]["slug"] not in mgr_slugs
+
+
+def test_14_supabase_secret_key_header_modes(monkeypatch):
+    from app import config as app_config
+    from app import storage as app_storage
+    from app import supabase_auth
+
+    monkeypatch.setattr(app_config, "SUPABASE_URL", "https://demo-project.supabase.co")
+    monkeypatch.setattr(app_config, "SUPABASE_PUBLISHABLE_KEY", "sb_publishable_demo_key")
+    monkeypatch.setattr(app_config, "SUPABASE_STORAGE_BUCKET", "keepsake-media")
+
+    # 1. Modern opaque sb_secret_... key: apikey header only (never Authorization Bearer)
+    monkeypatch.setattr(app_config, "SUPABASE_SECRET_KEY", "sb_secret_modern_opaque_key")
+
+    st_headers = app_storage._supabase_headers()
+    assert st_headers == {"apikey": "sb_secret_modern_opaque_key"}
+    assert "Authorization" not in st_headers
+
+    st_upload_headers = app_storage._supabase_headers(content_type="image/png", upsert=True)
+    assert st_upload_headers == {
+        "apikey": "sb_secret_modern_opaque_key",
+        "Content-Type": "image/png",
+        "x-upsert": "true",
+    }
+    assert "Authorization" not in st_upload_headers
+
+    auth_admin_headers = supabase_auth._admin_headers()
+    assert auth_admin_headers == {
+        "apikey": "sb_secret_modern_opaque_key",
+        "Content-Type": "application/json",
+    }
+    assert "Authorization" not in auth_admin_headers
+
+    # Publishable header remains unchanged
+    assert supabase_auth._pub_headers() == {
+        "apikey": "sb_publishable_demo_key",
+        "Content-Type": "application/json",
+    }
+
+    # 2. Legacy service_role JWT (eyJ...): retain both apikey and Authorization Bearer
+    legacy_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig"
+    monkeypatch.setattr(app_config, "SUPABASE_SECRET_KEY", legacy_jwt)
+
+    assert app_storage._supabase_headers(content_type="application/json") == {
+        "apikey": legacy_jwt,
+        "Authorization": f"Bearer {legacy_jwt}",
+        "Content-Type": "application/json",
+    }
+    assert supabase_auth._admin_headers() == {
+        "apikey": legacy_jwt,
+        "Authorization": f"Bearer {legacy_jwt}",
+        "Content-Type": "application/json",
+    }
+
+    # 3. Verify HTTP calls with sb_secret_... keep user access-token Auth untouched
+    captured_calls = []
+
+    class DummyResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url, params=None, headers=None):
+            captured_calls.append(("GET", url, dict(headers or {})))
+            if "/auth/v1/admin/users" in url:
+                return DummyResponse(200, {"users": []})
+            return DummyResponse(200, {"id": "u-1", "email": "user@example.com"})
+
+        def post(self, url, json=None, headers=None):
+            captured_calls.append(("POST", url, dict(headers or {})))
+            return DummyResponse(200, {"signedURL": "/object/sign/keepsake-media/test.png?token=abc"})
+
+    monkeypatch.setattr(app_config, "SUPABASE_SECRET_KEY", "sb_secret_modern_opaque_key")
+    monkeypatch.setattr(app_storage.httpx, "Client", DummyClient)
+    monkeypatch.setattr(supabase_auth.httpx, "Client", DummyClient)
+
+    signed = app_storage.create_signed_media_url("proj-1", "photos", "a.png")
+    assert signed.startswith("https://demo-project.supabase.co/storage/v1/")
+    assert supabase_auth.supabase_admin_find_user_by_email("nobody@example.com") is None
+    user_res = supabase_auth.supabase_get_user_from_access_token("user-session-jwt")
+    assert user_res["email"] == "user@example.com"
+
+    storage_call = captured_calls[0]
+    admin_call = captured_calls[1]
+    user_call = captured_calls[2]
+
+    assert storage_call[2]["apikey"] == "sb_secret_modern_opaque_key"
+    assert "Authorization" not in storage_call[2]
+
+    assert admin_call[2]["apikey"] == "sb_secret_modern_opaque_key"
+    assert "Authorization" not in admin_call[2]
+
+    assert user_call[2] == {
+        "apikey": "sb_publishable_demo_key",
+        "Authorization": "Bearer user-session-jwt",
+    }
+
+
+def test_15_personalized_cake_max_two_and_public_visibility(client: TestClient):
+    from app.project_service import build_public_experience_payload
+
+    # Create an isolated project for cake rules testing
+    p_res = client.post(
+        "/api/projects",
+        json={
+            "recipient_name": "Tara",
+            "creator_name": "Aditya",
+            "relationship_category": "friends",
+            "relationship_label": "Best friend",
+            "slug": "cake-rules-tara",
+        },
+    )
+    assert p_res.status_code == 201
+    proj = p_res.json()["project"]
+    pid = proj["id"]
+
+    # Studio sees all 8 default presets to pick from
+    assert len(proj["cakes_config"]["cakes"]) >= 8
+    client.put(f"/api/projects/{pid}/password", json={"password_mode": "none"})
+
+    # 1. Selecting 0 cakes or >2 cakes must fail with HTTP 400
+    assert (
+        client.put(f"/api/projects/{pid}/cakes", json={"selected_cake_keys": []}).status_code
+        == 400
+    )
+    assert (
+        client.put(
+            f"/api/projects/{pid}/cakes",
+            json={"selected_cake_keys": ["chocolate-eclipse", "strawberry-bloom", "vanilla-pearl"]},
+        ).status_code
+        == 400
+    )
+
+    # 2. Select 1 cake -> persist across re-fetch -> publish -> public shows ONLY that 1 cake
+    one_res = client.put(
+        f"/api/projects/{pid}/cakes",
+        json={"selected_cake_keys": ["strawberry-bloom"]},
+    )
+    assert one_res.status_code == 200
+    re_one = client.get(f"/api/projects/{pid}").json()["project"]
+    sel_one = [c["cake_key"] for c in re_one["cakes_config"]["cakes"] if c["is_selected"]]
+    assert sel_one == ["strawberry-bloom"]
+
+    pub_one = client.post(f"/api/projects/{pid}/publish")
+    assert pub_one.status_code == 200
+
+    guest = TestClient(app)
+    exp_one = guest.get("/api/public/projects/cake-rules-tara/experience").json()["experience"]
+    assert [c["cake_key"] for c in exp_one["cakes_config"]["cakes"]] == ["strawberry-bloom"]
+    assert exp_one["cakes_config"]["allow_recipient_choice"] is False
+
+    # 3. Select 2 cakes -> persist across re-fetch -> publish -> public shows ONLY those 2 cakes
+    two_res = client.put(
+        f"/api/projects/{pid}/cakes",
+        json={"selected_cake_keys": ["chocolate-eclipse", "vanilla-pearl"]},
+    )
+    assert two_res.status_code == 200
+    re_two = client.get(f"/api/projects/{pid}").json()["project"]
+    sel_two = [c["cake_key"] for c in re_two["cakes_config"]["cakes"] if c["is_selected"]]
+    assert sel_two == ["chocolate-eclipse", "vanilla-pearl"]
+
+    assert client.post(f"/api/projects/{pid}/publish").status_code == 200
+    exp_two = guest.get("/api/public/projects/cake-rules-tara/experience").json()["experience"]
+    assert [c["cake_key"] for c in exp_two["cakes_config"]["cakes"]] == [
+        "chocolate-eclipse",
+        "vanilla-pearl",
+    ]
+    assert exp_two["cakes_config"]["allow_recipient_choice"] is True
+
+    # 4. Upload a custom cake -> keeps max 2 selected, publishes & surfaces custom cake publicly
+    up_cake = client.post(
+        f"/api/projects/{pid}/cakes/upload",
+        files={"file": ("my_cake.png", _make_png_bytes(160, 140), "image/png")},
+        data={"name": "Tara Berry Custom"},
+    )
+    assert up_cake.status_code == 200
+    after_up = up_cake.json()["project"]["cakes_config"]["cakes"]
+    sel_after_up = [c for c in after_up if c["is_selected"]]
+    assert len(sel_after_up) == 2
+    assert any(c["name"] == "Tara Berry Custom" and c["custom_image_url"] for c in sel_after_up)
+
+    assert client.post(f"/api/projects/{pid}/publish").status_code == 200
+    exp_up = guest.get("/api/public/projects/cake-rules-tara/experience").json()["experience"]
+    assert len(exp_up["cakes_config"]["cakes"]) == 2
+    assert any(c["name"] == "Tara Berry Custom" for c in exp_up["cakes_config"]["cakes"])
+
+    # 5. Legacy compatibility: multi-row project with 1 is_selected filters cleanly to 1 public cake
+    legacy_payload = build_public_experience_payload(re_one)
+    assert len(legacy_payload["cakes_config"]["cakes"]) == 1
+    assert legacy_payload["cakes_config"]["cakes"][0]["cake_key"] == "strawberry-bloom"
+
+    assert client.delete(f"/api/projects/{pid}").status_code == 200
+
+
+def test_16_project_creation_idempotency_and_pool(client: TestClient, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import sys
+    import types
+    from app import config as app_config
+    from app import database as app_db
+
+    # 1. Sequential duplicate Idempotency-Key returns the exact same single project
+    idem_key = "idem-test-create-123"
+    r1 = client.post(
+        "/api/projects",
+        headers={"Idempotency-Key": idem_key},
+        json={"recipient_name": "Idem Star", "creator_name": "Aditya"},
+    )
+    assert r1.status_code == 201
+    p1 = r1.json()["project"]
+    assert len(p1["cakes_config"]["cakes"]) >= 8
+    assert len(p1["balloons"]) == 4
+
+    r2 = client.post(
+        "/api/projects",
+        headers={"Idempotency-Key": idem_key},
+        json={"recipient_name": "Idem Star", "creator_name": "Aditya"},
+    )
+    assert r2.status_code == 200
+    assert r2.json().get("deduplicated") is True
+    assert r2.json()["project"]["id"] == p1["id"]
+    assert r2.json()["project"]["slug"] == p1["slug"]
+
+    # 2. Concurrent burst with the same Idempotency-Key creates strictly ONE project
+    burst_key = "idem-concurrent-burst-456"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(
+                client.post,
+                "/api/projects",
+                headers={"Idempotency-Key": burst_key},
+                json={"recipient_name": "Burst Friend", "creator_name": "Aditya"},
+            )
+            for _ in range(4)
+        ]
+        burst_res = [f.result() for f in futs]
+
+    burst_ids = {res.json()["project"]["id"] for res in burst_res}
+    assert len(burst_ids) == 1
+    assert sorted(res.status_code for res in burst_res) == [200, 200, 200, 201]
+    burst_pid = next(iter(burst_ids))
+
+    # Clean up both created test projects
+    assert client.delete(f"/api/projects/{p1['id']}").status_code == 200
+    assert client.delete(f"/api/projects/{burst_pid}").status_code == 200
+
+    # 3. Verify _PgConnectionPool reuses healthy connections, rolls back dirty state, and closes cleanly
+    created_conns = []
+
+    class FakeInfo:
+        def __init__(self, status=0):
+            self.transaction_status = status
+
+    class FakeRawConn:
+        def __init__(self):
+            self.closed = False
+            self.broken = False
+            self.rollbacks = 0
+            self.info = FakeInfo(status=1)  # dirty INTRANS triggers rollback on release
+
+        def rollback(self):
+            self.rollbacks += 1
+            self.info.transaction_status = 0
+
+        def close(self):
+            self.closed = True
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_pq = types.ModuleType("psycopg.pq")
+    fake_pq.TransactionStatus = types.SimpleNamespace(IDLE=0)
+    fake_rows.dict_row = object()
+
+    def fake_connect(*args, **kwargs):
+        c = FakeRawConn()
+        created_conns.append(c)
+        return c
+
+    fake_psycopg.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+    monkeypatch.setitem(sys.modules, "psycopg.pq", fake_pq)
+    monkeypatch.setattr(app_config, "DATABASE_URL", "postgresql://demo:pass@localhost:5432/postgres")
+
+    app_db.close_db_pool()
+    c1 = app_db.get_connection()
+    c1.close()
+    assert created_conns[0].rollbacks == 1
+    assert created_conns[0].closed is False
+
+    c2 = app_db.get_connection()
+    c2.close()
+    stats = app_db.get_pg_pool_stats()
+    assert stats["created"] == 1
+    assert stats["reused"] == 1
+    assert stats["idle"] == 1
+
+    app_db.close_db_pool()
+    assert created_conns[0].closed is True
+    assert app_db.get_pg_pool_stats()["active"] is False
+
+
+
+
+
 
 
 

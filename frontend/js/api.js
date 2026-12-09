@@ -21,16 +21,113 @@ export function showToast(message, type = "info") {
   }, 3200);
 }
 
+export function makeClientKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `k-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function setButtonBusy(btn, busy, busyLabel = "Working...") {
+  if (!btn) return;
+  if (busy) {
+    if (btn.dataset.busy === "1") return;
+    btn.dataset.busy = "1";
+    btn.dataset.origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.style.opacity = "0.75";
+    btn.textContent = busyLabel;
+  } else {
+    btn.disabled = false;
+    btn.style.opacity = "";
+    if (btn.dataset.origHtml !== undefined) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+    delete btn.dataset.busy;
+  }
+}
+
+export async function withButtonLock(btn, busyLabel, fn) {
+  if (btn && btn.dataset.busy === "1") return null;
+  setButtonBusy(btn, true, busyLabel);
+  try {
+    return await fn();
+  } finally {
+    setButtonBusy(btn, false);
+  }
+}
+
+let _cachedAuth = null;
+let _cachedAuthTs = 0;
+let _cachedCatalog = null;
+
+export function invalidateStudioCache() {
+  _cachedAuth = null;
+  _cachedAuthTs = 0;
+}
+
+export async function getCachedAuthStatus(force = false) {
+  const now = Date.now();
+  if (!force && _cachedAuth && _cachedAuth.authenticated && now - _cachedAuthTs < 15000) {
+    return _cachedAuth;
+  }
+  const auth = await apiRequest("/api/auth/status");
+  _cachedAuth = auth;
+  _cachedAuthTs = Date.now();
+  return auth;
+}
+
+export async function getCachedCatalog() {
+  if (_cachedCatalog) return _cachedCatalog;
+  _cachedCatalog = await apiRequest("/api/studio/catalog");
+  return _cachedCatalog;
+}
+
 export async function apiRequest(url, options = {}) {
+  const { timeoutMs: customTimeoutMs, signal: externalSignal, ...fetchOptions } = options;
+  const isMultipart = fetchOptions.body instanceof FormData;
+  const timeoutMs = Number.isFinite(customTimeoutMs) ? customTimeoutMs : isMultipart ? 120000 : 25000;
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
   const opts = {
     credentials: "same-origin",
-    ...options,
+    ...fetchOptions,
+    signal: controller.signal,
   };
   if (opts.body && !(opts.body instanceof FormData) && typeof opts.body !== "string") {
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
     opts.body = JSON.stringify(opts.body);
   }
-  const res = await fetch(url, opts);
+
+  let res;
+  try {
+    res = await fetch(url, opts);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("Request timed out — please check your connection and try again.");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  }
+
   const contentType = res.headers.get("content-type") || "";
   let data = null;
   if (contentType.includes("application/json")) {
@@ -39,6 +136,7 @@ export async function apiRequest(url, options = {}) {
     data = await res.text();
   }
   if (!res.ok) {
+    if (res.status === 401) invalidateStudioCache();
     const detail = (data && data.detail) || `Request failed (${res.status})`;
     const err = new Error(detail);
     err.status = res.status;
